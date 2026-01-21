@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Game } from 'phaser';
 import { createPhaserGame } from './phaser/gameConfig';
 import { GameState, HexCoord } from './game/gameState';
