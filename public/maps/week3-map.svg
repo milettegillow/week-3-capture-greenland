@@ -1,0 +1,10 @@
+<svg viewBox="0 0 800 600" xmlns="http://www.w3.org/2000/svg">
+  <!-- Greenland: Large central region, roughly north-south elongated -->
+  <path id="greenland" d="M 200 50 L 350 50 L 400 100 L 450 200 L 450 350 L 400 450 L 350 550 L 200 550 L 150 450 L 150 350 L 150 200 L 150 100 Z" fill="#95a5a6"/>
+  
+  <!-- USA: Left side, smaller than Greenland -->
+  <path id="usa" d="M 50 200 L 120 180 L 130 250 L 120 320 L 80 350 L 50 320 L 40 250 Z" fill="#3498db"/>
+  
+  <!-- Denmark: Right side, smallest region -->
+  <path id="denmark" d="M 650 250 L 720 240 L 730 300 L 720 360 L 680 370 L 650 360 L 640 300 Z" fill="#e74c3c"/>
+</svg>

@@ -1,11 +1,16 @@
 import React from 'react';
+import { Faction } from '../game/gameState';
 
 interface GameOverlayProps {
   turn: number;
+  currentPlayer: Faction;
+  isPlayerTurn: boolean;
   onEndTurn: () => void;
 }
 
-export const GameOverlay: React.FC<GameOverlayProps> = ({ turn, onEndTurn }) => {
+export const GameOverlay: React.FC<GameOverlayProps> = ({ turn, currentPlayer, isPlayerTurn, onEndTurn }) => {
+  const playerName = currentPlayer === 'usa' ? '🇺🇸 USA' : '🇩🇰 Denmark';
+  
   return (
     <div
       style={{
@@ -21,28 +26,34 @@ export const GameOverlay: React.FC<GameOverlayProps> = ({ turn, onEndTurn }) => 
       }}
     >
       <div style={{ marginBottom: '10px', fontSize: '18px' }}>
-        Turn: {turn}
+        Turn: {turn} - {playerName}
       </div>
-      <button
-        onClick={onEndTurn}
-        style={{
-          padding: '8px 16px',
-          fontSize: '14px',
-          backgroundColor: '#3498db',
-          color: 'white',
-          border: 'none',
-          borderRadius: '4px',
-          cursor: 'pointer',
-        }}
-        onMouseOver={(e) => {
-          e.currentTarget.style.backgroundColor = '#2980b9';
-        }}
-        onMouseOut={(e) => {
-          e.currentTarget.style.backgroundColor = '#3498db';
-        }}
-      >
-        End Turn
-      </button>
+      {isPlayerTurn ? (
+        <button
+          onClick={onEndTurn}
+          style={{
+            padding: '8px 16px',
+            fontSize: '14px',
+            backgroundColor: '#3498db',
+            color: 'white',
+            border: 'none',
+            borderRadius: '4px',
+            cursor: 'pointer',
+          }}
+          onMouseOver={(e) => {
+            e.currentTarget.style.backgroundColor = '#2980b9';
+          }}
+          onMouseOut={(e) => {
+            e.currentTarget.style.backgroundColor = '#3498db';
+          }}
+        >
+          End Turn
+        </button>
+      ) : (
+        <div style={{ fontSize: '14px', color: '#95a5a6' }}>
+          AI thinking...
+        </div>
+      )}
     </div>
   );
 };
