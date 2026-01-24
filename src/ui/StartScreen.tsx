@@ -1,187 +1,191 @@
-import React, { useState } from 'react';
-import { Faction, GameSettings } from '../game/gameState';
-
-export type Difficulty = GameSettings['difficulty'];
+import React, { useState, useEffect } from 'react';
+import { GameSettings } from '../game/gameState';
+import './StartScreen.css';
+import mapRoomBg from '../assets/start/map-room-bg.webp';
+import portraitUs from '../assets/start/portrait-us.webp';
+import portraitDenmark from '../assets/start/portrait-denmark.webp';
 
 interface StartScreenProps {
   onStart: (settings: GameSettings) => void;
 }
 
 export const StartScreen: React.FC<StartScreenProps> = ({ onStart }) => {
-  const [faction, setFaction] = useState<Faction>('denmark');
-  const [difficulty, setDifficulty] = useState<Difficulty>('normal');
-  const [factCheckMode, setFactCheckMode] = useState<boolean>(true);
+  const [activeCard, setActiveCard] = useState<'usa' | 'denmark' | null>(null);
 
-  const handleStart = () => {
-    onStart({ faction, difficulty, factCheckMode });
+  const handleCardClick = (faction: 'usa' | 'denmark') => {
+    if (activeCard === faction) {
+      // Clicking the same card flips it back
+      setActiveCard(null);
+    } else {
+      // Clicking a different card flips it and closes the other
+      setActiveCard(faction);
+    }
+  };
+
+  const handleStart = (faction: 'usa' | 'denmark') => {
+    onStart({
+      faction,
+      difficulty: 'normal',
+      factCheckMode: true,
+    });
+  };
+
+  // Handle keyboard navigation
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActiveCard(null);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  const handleCardKeyDown = (e: React.KeyboardEvent, faction: 'usa' | 'denmark') => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleCardClick(faction);
+    }
+  };
+
+  const handleButtonKeyDown = (e: React.KeyboardEvent, faction: 'usa' | 'denmark') => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleStart(faction);
+    }
   };
 
   return (
-    <div
-      style={{
-        width: '100vw',
-        height: '100vh',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: '#1a1a2e',
-        color: 'white',
-        fontFamily: 'Arial, sans-serif',
-      }}
-    >
-      <h1
-        style={{
-          fontSize: '48px',
-          marginBottom: '40px',
-          textAlign: 'center',
-          color: '#e74c3c',
-        }}
-      >
-        CAPTURE ~~ICELAND~~ GREENLAND
+    <div className="start-screen">
+      <div className="start-screen-background" style={{ backgroundImage: `url(${mapRoomBg})` }} />
+      <div className="start-screen-overlay" />
+      
+      <h1 className="main-heading">
+        Make <span className="crossed-out-word">
+          <span className="replacement-word">Greenland</span>
+          <span className="original-word">Iceland</span>
+        </span> Great Again
       </h1>
-
-      <div
-        style={{
-          backgroundColor: 'rgba(255, 255, 255, 0.1)',
-          padding: '40px',
-          borderRadius: '12px',
-          minWidth: '400px',
-        }}
-      >
-        {/* Faction Selection */}
-        <div style={{ marginBottom: '30px' }}>
-          <label
-            style={{
-              display: 'block',
-              marginBottom: '15px',
-              fontSize: '18px',
-              fontWeight: 'bold',
-            }}
-          >
-            Choose Faction:
-          </label>
-          <div style={{ display: 'flex', gap: '15px' }}>
-            <button
-              onClick={() => setFaction('denmark')}
-              style={{
-                flex: 1,
-                padding: '15px',
-                fontSize: '16px',
-                backgroundColor: faction === 'denmark' ? '#e74c3c' : '#34495e',
-                color: 'white',
-                border: 'none',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                fontWeight: faction === 'denmark' ? 'bold' : 'normal',
-              }}
-            >
-              🇩🇰 Denmark
-            </button>
-            <button
-              onClick={() => setFaction('usa')}
-              style={{
-                flex: 1,
-                padding: '15px',
-                fontSize: '16px',
-                backgroundColor: faction === 'usa' ? '#3498db' : '#34495e',
-                color: 'white',
-                border: 'none',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                fontWeight: faction === 'usa' ? 'bold' : 'normal',
-              }}
-            >
-              🇺🇸 USA
-            </button>
-          </div>
-        </div>
-
-        {/* Difficulty Selection */}
-        <div style={{ marginBottom: '30px' }}>
-          <label
-            style={{
-              display: 'block',
-              marginBottom: '15px',
-              fontSize: '18px',
-              fontWeight: 'bold',
-            }}
-          >
-            Difficulty:
-          </label>
-          <div style={{ display: 'flex', gap: '10px' }}>
-            {(['easy', 'normal', 'hard'] as Difficulty[]).map((diff) => (
-              <button
-                key={diff}
-                onClick={() => setDifficulty(diff)}
-                style={{
-                  flex: 1,
-                  padding: '12px',
-                  fontSize: '14px',
-                  backgroundColor: difficulty === diff ? '#27ae60' : '#34495e',
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  textTransform: 'capitalize',
-                  fontWeight: difficulty === diff ? 'bold' : 'normal',
-                }}
-              >
-                {diff}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Fact-check Mode Toggle */}
-        <div style={{ marginBottom: '30px' }}>
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              fontSize: '16px',
-              cursor: 'pointer',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={factCheckMode}
-              onChange={(e) => setFactCheckMode(e.target.checked)}
-              style={{
-                width: '20px',
-                height: '20px',
-                cursor: 'pointer',
-              }}
-            />
-            <span>Fact-check mode (default ON)</span>
-          </label>
-        </div>
-
-        {/* Start Button */}
-        <button
-          onClick={handleStart}
-          style={{
-            width: '100%',
-            padding: '15px',
-            fontSize: '20px',
-            fontWeight: 'bold',
-            backgroundColor: '#27ae60',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            transition: 'background-color 0.2s',
-          }}
-          onMouseOver={(e) => {
-            e.currentTarget.style.backgroundColor = '#229954';
-          }}
-          onMouseOut={(e) => {
-            e.currentTarget.style.backgroundColor = '#27ae60';
-          }}
+      
+      <div className="cards-container">
+        {/* USA Card */}
+        <div
+          className={`card ${activeCard === 'usa' ? 'isFlipped' : ''}`}
+          onClick={() => handleCardClick('usa')}
+          onKeyDown={(e) => handleCardKeyDown(e, 'usa')}
+          tabIndex={0}
+          role="button"
+          aria-label="United States faction card"
         >
-          Start Game
-        </button>
+          <div className="cardInner">
+            <div className="cardFront">
+              <img src={portraitUs} alt="United States" className="portrait" />
+            </div>
+            <div className="cardBack">
+              <div className="cardContent">
+                <h2 className="factionTitle">UNITED STATES</h2>
+                <p className="factionDescription">
+                  A nation of ambition, momentum, and overwhelming presence.
+                  The United States approaches Greenland as a strategic opportunity: vast, remote, and rich with possibility.
+                </p>
+                
+                <div className="factionSection">
+                  <h3 className="sectionTitle">ADVANTAGES</h3>
+                  <ul className="factionList">
+                    <li>Strong military capabilities</li>
+                    <li>Rapid territorial expansion</li>
+                    <li>High early-game pressure</li>
+                  </ul>
+                </div>
+                
+                <div className="factionSection">
+                  <h3 className="sectionTitle">LIMITATIONS</h3>
+                  <ul className="factionList">
+                    <li>Diplomatic resistance escalates quickly</li>
+                    <li>Control is expensive to maintain</li>
+                    <li>Long-term stability is uncertain</li>
+                  </ul>
+                </div>
+                
+                <p className="factionTagline">
+                  "It’s a very good island. Everyone says so".
+                </p>
+                
+                <button
+                  className="ctaButton"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleStart('usa');
+                  }}
+                  onKeyDown={(e) => handleButtonKeyDown(e, 'usa')}
+                  aria-label="Play as the United States"
+                >
+                  PLAY AS THE UNITED STATES
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Denmark Card */}
+        <div
+          className={`card ${activeCard === 'denmark' ? 'isFlipped' : ''}`}
+          onClick={() => handleCardClick('denmark')}
+          onKeyDown={(e) => handleCardKeyDown(e, 'denmark')}
+          tabIndex={0}
+          role="button"
+          aria-label="Denmark faction card"
+        >
+          <div className="cardInner">
+            <div className="cardFront">
+              <img src={portraitDenmark} alt="Denmark" className="portrait" />
+            </div>
+            <div className="cardBack">
+              <div className="cardContent">
+                <h2 className="factionTitle">DENMARK</h2>
+                <p className="factionDescription">
+                  A long-standing steward of the North.
+                  Denmark approaches Greenland through governance, continuity, and deep historical ties.
+                </p>
+                
+                <div className="factionSection">
+                  <h3 className="sectionTitle">ADVANTAGES</h3>
+                  <ul className="factionList">
+                    <li>Strong diplomatic relationships</li>
+                    <li>Local legitimacy and alliances</li>
+                    <li>Sustainable long-term control</li>
+                  </ul>
+                </div>
+                
+                <div className="factionSection">
+                  <h3 className="sectionTitle">LIMITATIONS</h3>
+                  <ul className="factionList">
+                    <li>Limited military reach</li>
+                    <li>Slower early expansion</li>
+                    <li>Relies on negotiation over force</li>
+                  </ul>
+                </div>
+                
+                <p className="factionTagline">
+                  "Someone has to clean up this mess."
+                </p>
+                
+                <button
+                  className="ctaButton"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleStart('denmark');
+                  }}
+                  onKeyDown={(e) => handleButtonKeyDown(e, 'denmark')}
+                  aria-label="Play as Denmark"
+                >
+                  PLAY AS DENMARK
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
