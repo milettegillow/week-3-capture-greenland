@@ -34,11 +34,19 @@ export class HexGridScene extends Scene {
   private debugHitAreas: boolean = false; // Debug flag: show unit hit areas visually
   private unitHitAreaGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map(); // Debug graphics for unit hit areas
   private debugTerrain: boolean = false; // Debug flag: show terrain classification overlay
-  private terrainDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent terrain debug overlay
+  private terrainDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent terrain debug overlay (calibration mode)
+  private gameplayTerrainDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent terrain debug overlay (gameplay mode)
   private hoverDebugGfx: Phaser.GameObjects.Graphics | null = null; // Hover outline for terrain debug
-  private calibrationPreviewMode: 'color' | 'terrain' | 'manual' = 'color'; // Calibration preview mode
+  private debugRegion: boolean = false; // Debug flag: show region overlay
+  private regionDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent region debug overlay (calibration mode)
+  private gameplayRegionDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent region debug overlay (gameplay mode)
+  private isDraggingRegion: boolean = false; // Track if we're currently dragging to paint regions
+  private lastPaintedHexKey: string | null = null; // Last hex painted in current drag session
+  private isCalibrationMode: boolean = false; // Track if we're in calibration mode
+  private calibrationPreviewMode: 'color' | 'terrain' | 'manual' | 'region' = 'color'; // Calibration preview mode
   private calibrationOceanThreshold: number = 25; // Ocean classification threshold for calibration
   private manualTerrainMap: Map<string, 'ocean' | 'land'> = new Map(); // Manual terrain assignments: "q,r" -> terrain
+  private regionMap: Map<string, string> = new Map(); // Region assignments: "q,r" -> region
 
   public getBackgroundImage(): Phaser.GameObjects.Image | null {
     return this.backgroundImage;
@@ -51,11 +59,20 @@ export class HexGridScene extends Scene {
     this.redraw(); // Redraw to apply sampled colors
   }
 
-  public setCalibrationPreviewMode(mode: 'color' | 'terrain' | 'manual', oceanThreshold: number = -9): void {
+  public setCalibrationPreviewMode(mode: 'color' | 'terrain' | 'manual' | 'region', oceanThreshold: number = -9): void {
     this.calibrationPreviewMode = mode;
     this.calibrationOceanThreshold = oceanThreshold;
     console.log('[calibrateMap] setCalibrationPreviewMode', { mode, oceanThreshold });
     this.redraw(); // Redraw to apply preview mode
+  }
+  
+  public setRegionMap(regionMap: Map<string, string>): void {
+    this.regionMap = new Map(regionMap);
+    this.redraw(); // Redraw to show updated regions
+  }
+  
+  public getRegionMap(): Map<string, string> {
+    return new Map(this.regionMap);
   }
 
   public setManualTerrain(q: number, r: number, terrain: 'ocean' | 'land' | null): void {
@@ -190,10 +207,11 @@ export class HexGridScene extends Scene {
     this.debugGrid = urlParams.has('debugGrid');
     this.debugHitAreas = urlParams.has('debugHitAreas');
     this.debugTerrain = urlParams.get('debugTerrain') === '1';
+    this.debugRegion = urlParams.get('debugRegion') === '1';
     
     // In calibration mode, always show hex tiles
-    const isCalibrationMode = urlParams.get('calibrateMap') === '1';
-    if (isCalibrationMode) {
+    this.isCalibrationMode = urlParams.get('calibrateMap') === '1';
+    if (this.isCalibrationMode) {
       this.debugMap = true;
     }
   }
@@ -254,6 +272,37 @@ export class HexGridScene extends Scene {
       }
       
       console.log('[HexGridScene] Map configuration:', logData);
+      
+      // Log region counts if debugRegion is enabled
+      if (this.debugRegion) {
+        const regionCounts: Record<string, number> = {
+          usa: 0,
+          canada: 0,
+          europe: 0,
+          denmark: 0,
+          greenland: 0,
+          africa: 0,
+          centralAmerica: 0,
+          unassignedLand: 0,
+        };
+        let oceanCount = 0;
+        
+        for (const tile of tiles) {
+          if (tile.type === 'ocean') {
+            oceanCount++;
+          } else if (tile.region) {
+            regionCounts[tile.region] = (regionCounts[tile.region] || 0) + 1;
+          } else {
+            regionCounts.unassignedLand++;
+          }
+        }
+        
+        console.log('[HexGridScene] Region counts from tiles:', {
+          ...regionCounts,
+          ocean: oceanCount,
+          totalTiles: tiles.length,
+        });
+      }
     }
     
     this.redraw();
@@ -462,6 +511,12 @@ export class HexGridScene extends Scene {
     // When no unit is present, tile zones (depth 10) will receive clicks
     this.input.setTopOnly(true);
     
+    // Global pointer up handler to stop drag painting
+    this.input.on('pointerup', () => {
+      this.isDraggingRegion = false;
+      this.lastPaintedHexKey = null;
+    });
+    
     // Log debug flags on scene creation
     console.log('[HexGridScene] Scene created with debug flags:', {
       debugMap: this.debugMap,
@@ -537,7 +592,12 @@ export class HexGridScene extends Scene {
       this.createHexHitArea(tile);
     });
     
-    console.log(`[HexGridScene] Created ${this.tiles.length} tile hit areas with Polygon.Contains`);
+    const hitAreaCount = this.hexHitZones.size;
+    console.log(`[HexGridScene] Created ${hitAreaCount} tile hit areas with Polygon.Contains (tiles: ${this.tiles.length})`);
+    
+    if (this.debugRegion && !this.isCalibrationMode) {
+      console.log('[HexGridScene] redraw() completed with debugRegion enabled. Region overlay should be visible.');
+    }
     
     // Draw city labels
     this.tiles.forEach((tile) => {
@@ -597,6 +657,16 @@ export class HexGridScene extends Scene {
         }
       }
     }
+    
+    // Draw debug region overlay if enabled (calibration mode only)
+    if (this.debugRegion && this.isCalibrationMode) {
+      this.drawRegionDebugOverlay();
+    }
+    
+    // Draw gameplay region debug overlay if enabled
+    if (this.debugRegion && !this.isCalibrationMode) {
+      this.drawGameplayRegionDebugOverlay();
+    }
 
     // Draw all units
     this.units.forEach((unit) => {
@@ -605,9 +675,14 @@ export class HexGridScene extends Scene {
       }
     });
 
-    // Draw terrain debug overlay if enabled
-    if (this.debugTerrain) {
+    // Draw terrain debug overlay if enabled (calibration mode only - filled hexes)
+    if (this.debugTerrain && this.isCalibrationMode) {
       this.drawTerrainDebugOverlay();
+    }
+    
+    // Draw gameplay terrain debug overlay if enabled (thick outlines only)
+    if (this.debugTerrain && !this.isCalibrationMode) {
+      this.drawGameplayTerrainDebugOverlay();
     }
 
     // Add debug markers if enabled
@@ -726,7 +801,7 @@ export class HexGridScene extends Scene {
       }
     });
     
-    // Click handler
+    // Click handler with drag support for region painting
     polyObj.on('pointerdown', () => {
       console.log('[HexGridScene] TILE POINTERDOWN', { q, r, key, calibrationMode: this.calibrationPreviewMode, hasAnchorCallback: !!(this as any).anchorHexClickCallback });
       
@@ -737,16 +812,36 @@ export class HexGridScene extends Scene {
       const hasTile = !!tile;
       console.log('[HexGridScene] tile-clicked', { q, r, terrain, passable, hasTile });
       
+      // Log region info if debugRegion is enabled
+      if (this.debugRegion && tile) {
+        console.log('[HexGridScene] tile', { q, r, type: tile.type, region: tile.region });
+      }
+      
       // Clear hover outline (selection will be drawn by highlightHex)
       this.clearHexOutline(`${x},${y}`);
       
-      // Check if anchor mode is active (only in anchor mode, not in manual/terrain mode)
+      // Check if anchor mode is active (only in anchor mode, not in manual/terrain/region mode)
       if ((this as any).anchorHexClickCallback) {
         console.log('[HexGridScene] forwarding to anchorHexClickCallback');
         (this as any).anchorHexClickCallback(q, r);
       } else {
         console.log('[HexGridScene] emitting hex-clicked event:', { q, r });
         this.events.emit('hex-clicked', q, r);
+        // Start drag for region painting
+        if (this.calibrationPreviewMode === 'region') {
+          this.isDraggingRegion = true;
+          this.lastPaintedHexKey = key;
+        }
+      }
+    });
+    
+    // Support drag painting in region mode
+    polyObj.on('pointermove', () => {
+      if (this.calibrationPreviewMode === 'region' && this.isDraggingRegion && this.input.activePointer && this.input.activePointer.isDown && this.lastPaintedHexKey !== key) {
+        // Only paint if we haven't painted this hex in this drag session
+        console.log('[HexGridScene] drag painting hex:', { q, r, key });
+        this.events.emit('hex-clicked', q, r);
+        this.lastPaintedHexKey = key;
       }
     });
     
@@ -936,7 +1031,7 @@ export class HexGridScene extends Scene {
   ): void {
     // In gameplay mode (non-debug), don't draw fills - overlay is primary visual
     // Only draw outlines in debug mode, calibration preview modes, or for selection/reachability
-    const isCalibrationPreview = this.calibrationPreviewMode === 'terrain' || this.calibrationPreviewMode === 'manual';
+    const isCalibrationPreview = this.calibrationPreviewMode === 'terrain' || this.calibrationPreviewMode === 'manual' || this.calibrationPreviewMode === 'region';
     if (!this.debugMap && !isCalibrationPreview && !isSelected && !isReachable) {
       return; // Skip drawing invisible tiles
     }
@@ -981,6 +1076,74 @@ export class HexGridScene extends Scene {
       graphics.closePath();
       graphics.fillPath(); // Fill first
       graphics.strokePath(); // Then stroke
+    } else if (this.calibrationPreviewMode === 'region' && !isSelected && !isReachable) {
+      // Region mode: draw terrain at 50% opacity first, then region on top
+      const key = `${tile.coord.q},${tile.coord.r}`;
+      const region = this.regionMap.get(key);
+      
+      // First, draw terrain background at 50% opacity
+      const manualTerrain = this.getManualTerrain(tile.coord.q, tile.coord.r);
+      let terrainColor: number;
+      if (manualTerrain === 'ocean') {
+        terrainColor = 0x1e5bff; // Blue
+      } else if (manualTerrain === 'land') {
+        terrainColor = 0x8b5a2b; // Brown
+      } else {
+        // Determine terrain from sampled color
+        const sampledColor = this.sampleImageColorAtHex(tile.coord.q, tile.coord.r);
+        if (sampledColor) {
+          const hex = sampledColor.replace('#', '');
+          const rVal = parseInt(hex.substring(0, 2), 16);
+          const gVal = parseInt(hex.substring(2, 4), 16);
+          const bVal = parseInt(hex.substring(4, 6), 16);
+          const terrain = classifyTerrain({ r: rVal, g: gVal, b: bVal }, { oceanThreshold: this.calibrationOceanThreshold });
+          terrainColor = terrain === 'ocean' ? 0x1e5bff : 0x8b5a2b;
+        } else {
+          terrainColor = 0x1e5bff; // Default to ocean
+        }
+      }
+      
+      // Draw terrain background at 50% opacity
+      graphics.fillStyle(terrainColor, 0.5);
+      graphics.beginPath();
+      graphics.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        graphics.lineTo(points[i].x, points[i].y);
+      }
+      graphics.closePath();
+      graphics.fillPath();
+      
+      // Then draw region color on top if assigned
+      if (region) {
+        const regionColors: Record<string, number> = {
+          usa: 0xff0000,
+          canada: 0xff6600,
+          europe: 0x0000ff,
+          denmark: 0xff00ff,
+          greenland: 0x00ff00,
+          africa: 0xffff00,
+          centralAmerica: 0xff00aa,
+        };
+        const regionColor = regionColors[region] || 0x95a5a6;
+        graphics.fillStyle(regionColor, 0.7); // Region at 70% opacity on top of 50% terrain
+        graphics.beginPath();
+        graphics.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i++) {
+          graphics.lineTo(points[i].x, points[i].y);
+        }
+        graphics.closePath();
+        graphics.fillPath();
+      }
+      
+      // Draw outline
+      graphics.lineStyle(1, 0x2c3e50, 0.8);
+      graphics.beginPath();
+      graphics.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        graphics.lineTo(points[i].x, points[i].y);
+      }
+      graphics.closePath();
+      graphics.strokePath();
     } else {
       // Normal mode: use computed color
       const baseColor = this.getTileColor(tile);
@@ -1184,7 +1347,113 @@ export class HexGridScene extends Scene {
     }
   }
 
+  /**
+   * Draw gameplay region debug overlay showing region assignments for all tiles.
+   * Only draws when debugRegion flag is enabled via ?debugRegion=1 URL param in gameplay mode.
+   * Uses tile.region directly from Tile objects (not calibration regionMap).
+   * Ocean: very light blue, land with region: fill by region color, land without region: grey fill.
+   */
+  private drawGameplayRegionDebugOverlay(): void {
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot draw gameplay region debug overlay: hexSize not set');
+      return;
+    }
+
+    if (this.tiles.length === 0) {
+      console.warn('[HexGridScene] Cannot draw gameplay region debug overlay: no tiles');
+      return;
+    }
+
+    // Create or reuse graphics layer
+    if (!this.gameplayRegionDebugGfx) {
+      this.gameplayRegionDebugGfx = this.add.graphics();
+      this.gameplayRegionDebugGfx.setDepth(12); // Above map overlay (0) and hex tiles, below units (20)
+    }
+
+    // Clear previous drawing
+    this.gameplayRegionDebugGfx.clear();
+
+    // Region color mapping (distinct obvious colors)
+    const regionColors: Record<string, number> = {
+      usa: 0xff0000, // Red
+      canada: 0xff6600, // Orange
+      europe: 0x0000ff, // Blue
+      denmark: 0xff00ff, // Magenta
+      greenland: 0x00ff00, // Green
+      africa: 0xffff00, // Yellow
+      centralAmerica: 0xff00aa, // Pink
+    };
+
+    // Count regions for summary log
+    const regionCounts: Record<string, number> = {
+      usa: 0,
+      canada: 0,
+      europe: 0,
+      denmark: 0,
+      greenland: 0,
+      africa: 0,
+      centralAmerica: 0,
+      unassignedLand: 0,
+    };
+    let oceanCount = 0;
+
+    // Draw region overlay for each tile
+    for (const tile of this.tiles) {
+      const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
+      const points = this.getHexPoints(x, y);
+
+      let fillColor: number;
+      let fillAlpha: number = 0.25; // Translucent
+
+      if (tile.type === 'ocean') {
+        // Ocean: very light blue or no fill
+        fillColor = 0x1e5bff; // Light blue
+        fillAlpha = 0.1; // Very light
+        oceanCount++;
+      } else if (tile.region && regionColors[tile.region]) {
+        // Land with region: use region color
+        fillColor = regionColors[tile.region];
+        fillAlpha = 0.25;
+        regionCounts[tile.region] = (regionCounts[tile.region] || 0) + 1;
+      } else {
+        // Land without region: grey
+        fillColor = 0x95a5a6; // Grey
+        fillAlpha = 0.25;
+        regionCounts.unassignedLand++;
+      }
+
+      // Draw filled hex
+      this.gameplayRegionDebugGfx.fillStyle(fillColor, fillAlpha);
+      this.gameplayRegionDebugGfx.beginPath();
+      this.gameplayRegionDebugGfx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        this.gameplayRegionDebugGfx.lineTo(points[i].x, points[i].y);
+      }
+      this.gameplayRegionDebugGfx.closePath();
+      this.gameplayRegionDebugGfx.fillPath();
+
+      // Draw thin outline
+      this.gameplayRegionDebugGfx.lineStyle(1, 0x2c3e50, 0.6);
+      this.gameplayRegionDebugGfx.beginPath();
+      this.gameplayRegionDebugGfx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        this.gameplayRegionDebugGfx.lineTo(points[i].x, points[i].y);
+      }
+      this.gameplayRegionDebugGfx.closePath();
+      this.gameplayRegionDebugGfx.strokePath();
+    }
+
+    console.log('[HexGridScene] Drew gameplay region debug overlay:', {
+      ...regionCounts,
+      ocean: oceanCount,
+      totalTiles: this.tiles.length,
+    });
+  }
+
   private getHexPoints(centerX: number, centerY: number): Array<{ x: number; y: number }> {
+    if (this.hexSize === null) {
+      throw new Error('hexSize not set. Cannot compute hex points.');
+    }
     const points: Array<{ x: number; y: number }> = [];
     for (let i = 0; i < 6; i++) {
       const angle = (Math.PI / 3) * i - Math.PI / 6; // Pointy top
@@ -1194,6 +1463,60 @@ export class HexGridScene extends Scene {
       });
     }
     return points;
+  }
+
+  /**
+   * Draw gameplay terrain debug overlay showing thick outlines for all tiles.
+   * Only draws when debugTerrain flag is enabled via ?debugTerrain=1 URL param in gameplay mode.
+   * Ocean tiles: blue outline, all other tiles: brown outline.
+   */
+  private drawGameplayTerrainDebugOverlay(): void {
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot draw gameplay terrain debug overlay: hexSize not set');
+      return;
+    }
+
+    if (this.tiles.length === 0) {
+      console.warn('[HexGridScene] Cannot draw gameplay terrain debug overlay: no tiles');
+      return;
+    }
+
+    // Create or reuse graphics layer
+    if (!this.gameplayTerrainDebugGfx) {
+      this.gameplayTerrainDebugGfx = this.add.graphics();
+      this.gameplayTerrainDebugGfx.setDepth(15); // Above map overlay and hex tiles, below units
+    }
+
+    // Clear previous drawing
+    this.gameplayTerrainDebugGfx.clear();
+
+    // Draw thick outlines for each tile
+    for (const tile of this.tiles) {
+      const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
+      const points = this.getHexPoints(x, y);
+
+      // Ocean tiles: blue outline, all others: brown outline
+      if (tile.type === 'ocean') {
+        this.gameplayTerrainDebugGfx.lineStyle(3, 0x0066ff, 0.9); // Blue, thick, high alpha
+      } else {
+        this.gameplayTerrainDebugGfx.lineStyle(3, 0x8b5a2b, 0.9); // Brown, thick, high alpha
+      }
+
+      // Draw hex outline
+      this.gameplayTerrainDebugGfx.beginPath();
+      this.gameplayTerrainDebugGfx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        this.gameplayTerrainDebugGfx.lineTo(points[i].x, points[i].y);
+      }
+      this.gameplayTerrainDebugGfx.closePath();
+      this.gameplayTerrainDebugGfx.strokePath();
+    }
+
+    console.log('[HexGridScene] Drew gameplay terrain debug overlay:', {
+      tileCount: this.tiles.length,
+      oceanTiles: this.tiles.filter(t => t.type === 'ocean').length,
+      nonOceanTiles: this.tiles.filter(t => t.type !== 'ocean').length,
+    });
   }
 
   /**
@@ -1284,6 +1607,103 @@ export class HexGridScene extends Scene {
     }
 
     console.log(`[HexGridScene] Terrain overlay counts { ocean: ${oceanCount}, land: ${landCount}, other: ${otherCount} }`);
+  }
+
+  /**
+   * Draw region debug overlay showing region assignments for all tiles.
+   * Only draws when debugRegion flag is enabled via ?debugRegion=1 URL param.
+   */
+  private drawRegionDebugOverlay(): void {
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot draw region debug overlay: hexSize not set');
+      return;
+    }
+
+    if (this.tiles.length === 0) {
+      console.warn('[HexGridScene] Cannot draw region debug overlay: no tiles');
+      return;
+    }
+
+    // Create or reuse graphics layer
+    if (!this.regionDebugGfx) {
+      this.regionDebugGfx = this.add.graphics();
+      this.regionDebugGfx.setDepth(5); // Above map overlay (0) but below units (10+)
+    }
+
+    // Clear previous drawing
+    this.regionDebugGfx.clear();
+
+    // Region color mapping
+    const regionColors: Record<string, number> = {
+      usa: 0xff0000, // Red
+      canada: 0xff6600, // Orange
+      europe: 0x0000ff, // Blue
+      denmark: 0xff00ff, // Magenta
+      greenland: 0x00ff00, // Green
+      africa: 0xffff00, // Yellow
+      centralAmerica: 0xff00aa, // Pink
+    };
+
+    // Count regions for summary log
+    const regionCounts: Record<string, number> = {
+      usa: 0,
+      canada: 0,
+      europe: 0,
+      denmark: 0,
+      greenland: 0,
+      africa: 0,
+      centralAmerica: 0,
+    };
+    let unassignedLand = 0;
+    let oceanCount = 0;
+
+    // Draw region overlay for each tile
+    for (const tile of this.tiles) {
+      const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
+      const key = `${tile.coord.q},${tile.coord.r}`;
+      const region = this.regionMap.get(key);
+      const points = this.getHexPoints(x, y);
+
+      let fillColor: number;
+      let fillAlpha: number = 0.4; // Translucent
+
+      if (tile.type === 'ocean') {
+        fillColor = 0x1e5bff; // Blue for ocean
+        oceanCount++;
+      } else if (region && regionColors[region]) {
+        fillColor = regionColors[region];
+        regionCounts[region] = (regionCounts[region] || 0) + 1;
+      } else {
+        fillColor = 0x95a5a6; // Gray for unassigned land
+        unassignedLand++;
+      }
+
+      // Draw filled hex with alpha
+      this.regionDebugGfx.fillStyle(fillColor, fillAlpha);
+      this.regionDebugGfx.beginPath();
+      this.regionDebugGfx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        this.regionDebugGfx.lineTo(points[i].x, points[i].y);
+      }
+      this.regionDebugGfx.closePath();
+      this.regionDebugGfx.fillPath();
+
+      // Draw thin outline
+      this.regionDebugGfx.lineStyle(1, 0x2c3e50, 0.8);
+      this.regionDebugGfx.beginPath();
+      this.regionDebugGfx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        this.regionDebugGfx.lineTo(points[i].x, points[i].y);
+      }
+      this.regionDebugGfx.closePath();
+      this.regionDebugGfx.strokePath();
+    }
+
+    console.log('[HexGridScene] Region overlay counts', {
+      ...regionCounts,
+      unassignedLand,
+      ocean: oceanCount,
+    });
   }
 
   /**

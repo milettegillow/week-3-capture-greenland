@@ -101,6 +101,17 @@ function validateJsonMap(data: any): void {
         throw new Error(`Tile ${i}: "color" must be a valid hex color (e.g. "#RRGGBB")`);
       }
     }
+    
+    // Validate region (optional)
+    if (tile.region !== undefined) {
+      if (typeof tile.region !== 'string') {
+        throw new Error(`Tile ${i}: "region" must be a string if provided`);
+      }
+      const validRegions = ['usa', 'canada', 'europe', 'denmark', 'greenland', 'africa', 'centralAmerica'];
+      if (!validRegions.includes(tile.region)) {
+        throw new Error(`Tile ${i}: Invalid region "${tile.region}". Valid regions: ${validRegions.join(', ')}`);
+      }
+    }
   }
   
   // Validate units (optional)

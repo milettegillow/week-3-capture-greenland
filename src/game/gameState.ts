@@ -13,6 +13,7 @@ export interface Tile {
   owner: Faction | null;
   productionCooldown?: number; // For cities: cooldown until next production (0 = ready)
   color?: string; // Optional: hex color string (e.g. "#RRGGBB") for sampled pixel color
+  region?: string; // Optional: geographic region tag (never set for ocean tiles)
 }
 
 export interface Unit {
@@ -812,9 +813,64 @@ export class GameState {
         type: tileData.terrain,
         owner,
         color: tileData.color, // Preserve color if present
+        region: tileData.region, // Preserve region if present
       });
       this.mapBounds.push(coord);
     }
+    
+    // Log tile type counts for verification
+    const tileCounts: Record<string, number> = {
+      total: this.tiles.size,
+      ocean: 0,
+      land: 0,
+      usaHome: 0,
+      denmarkHome: 0,
+      city: 0,
+      flightPath: 0,
+    };
+    
+    for (const tile of this.tiles.values()) {
+      const type = tile.type;
+      if (type === 'ocean') {
+        tileCounts.ocean++;
+      } else if (type === 'land') {
+        tileCounts.land++;
+      } else if (type === 'usaHome') {
+        tileCounts.usaHome++;
+      } else if (type === 'denmarkHome') {
+        tileCounts.denmarkHome++;
+      } else if (type === 'city') {
+        tileCounts.city++;
+      } else if (type === 'flightPath') {
+        tileCounts.flightPath++;
+      }
+    }
+    
+    console.log('[GameState] Loaded JSON tiles:', tileCounts);
+    
+    // Log region counts for verification
+    const regionCounts: Record<string, number> = {
+      usa: 0,
+      canada: 0,
+      europe: 0,
+      denmark: 0,
+      greenland: 0,
+      africa: 0,
+      centralAmerica: 0,
+      unassignedLand: 0,
+    };
+    
+    for (const tile of this.tiles.values()) {
+      if (tile.type !== 'ocean') {
+        if (tile.region) {
+          regionCounts[tile.region] = (regionCounts[tile.region] || 0) + 1;
+        } else {
+          regionCounts.unassignedLand++;
+        }
+      }
+    }
+    
+    console.log('[GameState] Region counts:', regionCounts);
     
     // Create initial units from JSON if provided
     if (mapData.units && mapData.units.length > 0) {

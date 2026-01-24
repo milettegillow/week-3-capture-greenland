@@ -5,8 +5,10 @@ import { GameState } from '../game/gameState';
 import { generateHexMapFromRaster, RasterToHexConfig } from '../maps/rasterToHexMap';
 import { JsonMap } from '../game/map/mapTypes';
 import { HexGridScene } from '../phaser/scenes/HexGridScene';
-import { axialToPixel } from '../hex/hexMath';
+import { axialToPixel, HexCoord } from '../hex/hexMath';
 import { classifyTerrain } from '../game/map/classifyTerrain';
+import { RegionType } from '../game/map/mapTypes';
+import { getHexesInRadius, floodFillLand } from './regionPaintUtils';
 
 export const MapCalibration: React.FC = () => {
   const phaserRef = useRef<HTMLDivElement>(null);
@@ -46,19 +48,44 @@ export const MapCalibration: React.FC = () => {
     { q: 17, r: 6 },
     { q: 17, r: 5 }
   ]);
-  const [previewMode, setPreviewMode] = useState<'color' | 'terrain' | 'manual'>('color');
+  const [previewMode, setPreviewMode] = useState<'color' | 'terrain' | 'manual' | 'region'>('color');
   const [oceanThreshold, setOceanThreshold] = useState<number>(-9);
   const [manualTerrain, setManualTerrain] = useState<Map<string, 'ocean' | 'land'>>(new Map()); // Map of "q,r" -> terrain
+  const [selectedRegion, setSelectedRegion] = useState<RegionType | 'eraser' | null>(null);
+  const [brushSize, setBrushSize] = useState<number>(1);
+  const [paintLandOnly, setPaintLandOnly] = useState<boolean>(true);
+  const [floodFill, setFloodFill] = useState<boolean>(false);
+  const [regionMap, setRegionMap] = useState<Map<string, RegionType>>(new Map()); // Map of "q,r" -> region
   
   // Use refs to access current values in click handler (avoid stale closures)
   const previewModeRef = useRef(previewMode);
   const oceanThresholdRef = useRef(oceanThreshold);
+  const selectedRegionRef = useRef(selectedRegion);
+  const brushSizeRef = useRef(brushSize);
+  const paintLandOnlyRef = useRef(paintLandOnly);
+  const floodFillRef = useRef(floodFill);
+  const regionMapRef = useRef(regionMap);
   useEffect(() => {
     previewModeRef.current = previewMode;
   }, [previewMode]);
   useEffect(() => {
     oceanThresholdRef.current = oceanThreshold;
   }, [oceanThreshold]);
+  useEffect(() => {
+    selectedRegionRef.current = selectedRegion;
+  }, [selectedRegion]);
+  useEffect(() => {
+    brushSizeRef.current = brushSize;
+  }, [brushSize]);
+  useEffect(() => {
+    paintLandOnlyRef.current = paintLandOnly;
+  }, [paintLandOnly]);
+  useEffect(() => {
+    floodFillRef.current = floodFill;
+  }, [floodFill]);
+  useEffect(() => {
+    regionMapRef.current = regionMap;
+  }, [regionMap]);
   
   // Initialize game state with minimal settings
   useEffect(() => {
@@ -109,7 +136,109 @@ export const MapCalibration: React.FC = () => {
       const handleHexClick = (q: number, r: number) => {
         const currentPreviewMode = previewModeRef.current;
         const currentOceanThreshold = oceanThresholdRef.current;
+        const currentSelectedRegion = selectedRegionRef.current;
+        const currentBrushSize = brushSizeRef.current;
+        const currentPaintLandOnly = paintLandOnlyRef.current;
+        const currentFloodFill = floodFillRef.current;
         console.log('[MapCalibration] handleHexClick called:', { q, r, previewMode: currentPreviewMode, startPlacementMode });
+        
+        // Region painting mode
+        if (currentPreviewMode === 'region' && currentSelectedRegion) {
+          const scene = gameRef.current?.scene.getScene('HexGridScene') as HexGridScene;
+          if (scene) {
+            const centerHex: HexCoord = { q, r };
+            
+            // Determine which hexes to paint
+            let hexesToPaint: HexCoord[] = [];
+            
+            if (currentFloodFill) {
+              // Flood fill connected landmass
+              const isLand = (coord: HexCoord): boolean => {
+                const manualTerrain = scene.getManualTerrain(coord.q, coord.r);
+                if (manualTerrain !== null) {
+                  return manualTerrain === 'land';
+                }
+                const sampledColor = scene.sampleImageColorAtHex(coord.q, coord.r);
+                if (sampledColor) {
+                  const hex = sampledColor.replace('#', '');
+                  const rVal = parseInt(hex.substring(0, 2), 16);
+                  const gVal = parseInt(hex.substring(2, 4), 16);
+                  const bVal = parseInt(hex.substring(4, 6), 16);
+                  const terrain = classifyTerrain({ r: rVal, g: gVal, b: bVal }, { oceanThreshold: currentOceanThreshold });
+                  return terrain === 'land';
+                }
+                return false;
+              };
+              
+              hexesToPaint = floodFillLand(centerHex, isLand, {
+                qMin: config.qMin,
+                qMax: config.qMax,
+                rMin: config.rMin,
+                rMax: config.rMax,
+              });
+            } else {
+              // Brush painting
+              hexesToPaint = getHexesInRadius(centerHex, currentBrushSize);
+            }
+            
+            // Apply region to each hex
+            const updates = new Map<string, RegionType | undefined>();
+            for (const hex of hexesToPaint) {
+              const key = `${hex.q},${hex.r}`;
+              
+              // Check if tile is ocean (skip if paintLandOnly is true)
+              const manualTerrain = scene.getManualTerrain(hex.q, hex.r);
+              let isOcean = false;
+              if (manualTerrain === 'ocean') {
+                isOcean = true;
+              } else if (manualTerrain === null) {
+                const sampledColor = scene.sampleImageColorAtHex(hex.q, hex.r);
+                if (sampledColor) {
+                  const hexColor = sampledColor.replace('#', '');
+                  const rVal = parseInt(hexColor.substring(0, 2), 16);
+                  const gVal = parseInt(hexColor.substring(2, 4), 16);
+                  const bVal = parseInt(hexColor.substring(4, 6), 16);
+                  const terrain = classifyTerrain({ r: rVal, g: gVal, b: bVal }, { oceanThreshold: currentOceanThreshold });
+                  isOcean = terrain === 'ocean';
+                } else {
+                  isOcean = true;
+                }
+              }
+              
+              if (currentPaintLandOnly && isOcean) {
+                continue;
+              }
+              
+              if (currentSelectedRegion === 'eraser') {
+                updates.set(key, undefined);
+              } else {
+                updates.set(key, currentSelectedRegion);
+              }
+            }
+            
+            // Apply updates
+            setRegionMap(prev => {
+              const newMap = new Map(prev);
+              updates.forEach((region, key) => {
+                if (region === undefined) {
+                  newMap.delete(key);
+                } else {
+                  newMap.set(key, region);
+                }
+              });
+              // Update scene with new map
+              const scene = gameRef.current?.scene.getScene('HexGridScene') as HexGridScene;
+              if (scene) {
+                scene.setRegionMap(newMap);
+              }
+              return newMap;
+            });
+            
+            console.log(`[MapCalibration] Painted ${updates.size} hexes with region ${currentSelectedRegion === 'eraser' ? '(erased)' : currentSelectedRegion}`);
+          }
+          return;
+        }
+        
         // Manual terrain assignment mode (works in both 'manual' and 'terrain' preview modes)
         if (currentPreviewMode === 'manual' || currentPreviewMode === 'terrain') {
           console.log('[MapCalibration] In manual/terrain mode, processing terrain toggle');
@@ -342,6 +471,9 @@ export const MapCalibration: React.FC = () => {
           scene.setManualTerrain(q, r, terrain);
         });
         
+        // Restore region assignments
+        scene.setRegionMap(regionMap);
+        
         // Enable anchor mode click handlers if anchor mode is active (only if not in start placement mode)
         if (anchorMode && !startPlacementMode) {
           scene.setAnchorMode(true, (q: number, r: number) => {
@@ -460,6 +592,21 @@ export const MapCalibration: React.FC = () => {
         console.log(`[MapCalibration] Applied ${manualTerrain.size} manual terrain assignments to generated map`);
       }
       
+      // Apply region assignments to generated map
+      if (regionMap.size > 0) {
+        regionMap.forEach((region, key) => {
+          const [q, r] = key.split(',').map(Number);
+          const tileIndex = map.tiles.findIndex(t => t.q === q && t.r === r);
+          if (tileIndex >= 0) {
+            // Only set region if tile is not ocean
+            if (map.tiles[tileIndex].terrain !== 'ocean') {
+              map.tiles[tileIndex].region = region;
+            }
+          }
+        });
+        console.log(`[MapCalibration] Applied ${regionMap.size} region assignments to generated map`);
+      }
+      
       // Ensure every tile has terrain (safety check)
       let tilesWithoutTerrain = 0;
       map.tiles.forEach(tile => {
@@ -498,6 +645,32 @@ export const MapCalibration: React.FC = () => {
         other: otherCount,
         total: map.tiles.length,
         threshold: oceanThreshold 
+      });
+      
+      // Count region distribution
+      const regionCounts: Record<string, number> = {
+        usa: 0,
+        canada: 0,
+        europe: 0,
+        denmark: 0,
+        greenland: 0,
+        africa: 0,
+        centralAmerica: 0,
+      };
+      let unassignedLand = 0;
+      map.tiles.forEach(tile => {
+        if (tile.terrain !== 'ocean') {
+          if (tile.region) {
+            regionCounts[tile.region] = (regionCounts[tile.region] || 0) + 1;
+          } else {
+            unassignedLand++;
+          }
+        }
+      });
+      
+      console.log('[calibrateMap] export region counts', {
+        ...regionCounts,
+        unassignedLand,
       });
       
       // Add overlay configuration from current calibration state
@@ -831,6 +1004,34 @@ export const MapCalibration: React.FC = () => {
             >
               Terrain
             </button>
+            <button
+              onClick={() => setPreviewMode('manual')}
+              style={{
+                padding: '8px 12px',
+                backgroundColor: previewMode === 'manual' ? '#3498db' : '#7f8c8d',
+                color: 'white',
+                border: 'none',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                flex: 1,
+              }}
+            >
+              Manual
+            </button>
+            <button
+              onClick={() => setPreviewMode('region')}
+              style={{
+                padding: '8px 12px',
+                backgroundColor: previewMode === 'region' ? '#3498db' : '#7f8c8d',
+                color: 'white',
+                border: 'none',
+                borderRadius: '4px',
+                cursor: 'pointer',
+                flex: 1,
+              }}
+            >
+              Region
+            </button>
           </div>
           {previewMode === 'terrain' && (
             <>
@@ -857,6 +1058,119 @@ export const MapCalibration: React.FC = () => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <div style={{ width: '20px', height: '20px', backgroundColor: '#8b5a2b', borderRadius: '2px' }}></div>
                   <span>Land</span>
+                </div>
+              </div>
+            </>
+          )}
+          {previewMode === 'region' && (
+            <>
+              <div style={{ marginTop: '10px', marginBottom: '10px' }}>
+                <div style={{ fontWeight: 'bold', marginBottom: '5px' }}>Region Palette</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '5px', marginBottom: '10px' }}>
+                  {(['usa', 'canada', 'europe', 'denmark', 'greenland', 'africa', 'centralAmerica'] as RegionType[]).map(region => {
+                    const colors: Record<RegionType, string> = {
+                      usa: '#ff0000',
+                      canada: '#ff6600',
+                      europe: '#0000ff',
+                      denmark: '#ff00ff',
+                      greenland: '#00ff00',
+                      africa: '#ffff00',
+                      centralAmerica: '#ff00aa',
+                    };
+                    return (
+                      <button
+                        key={region}
+                        onClick={() => setSelectedRegion(region)}
+                        style={{
+                          padding: '8px',
+                          backgroundColor: selectedRegion === region ? colors[region] : '#555',
+                          color: 'white',
+                          border: selectedRegion === region ? '2px solid white' : '1px solid #777',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                          fontSize: '11px',
+                        }}
+                      >
+                        {region}
+                      </button>
+                    );
+                  })}
+                  <button
+                    onClick={() => setSelectedRegion('eraser')}
+                    style={{
+                      padding: '8px',
+                      backgroundColor: selectedRegion === 'eraser' ? '#333' : '#555',
+                      color: 'white',
+                      border: selectedRegion === 'eraser' ? '2px solid white' : '1px solid #777',
+                      borderRadius: '4px',
+                      cursor: 'pointer',
+                      fontSize: '11px',
+                      gridColumn: 'span 2',
+                    }}
+                  >
+                    Eraser
+                  </button>
+                </div>
+              </div>
+              
+              <div style={{ marginTop: '10px', marginBottom: '10px' }}>
+                <div style={{ fontWeight: 'bold', marginBottom: '5px' }}>Brush Controls</div>
+                <div style={{ marginBottom: '5px' }}>
+                  Brush Size: {brushSize}
+                  <input
+                    type="range"
+                    min="1"
+                    max="3"
+                    step="1"
+                    value={brushSize}
+                    onChange={(e) => setBrushSize(parseInt(e.target.value) || 1)}
+                    style={{ width: '100%', marginTop: '5px' }}
+                  />
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '5px' }}>
+                  <input
+                    type="checkbox"
+                    checked={paintLandOnly}
+                    onChange={(e) => setPaintLandOnly(e.target.checked)}
+                  />
+                  <span>Paint land only (skip ocean)</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '5px' }}>
+                  <input
+                    type="checkbox"
+                    checked={floodFill}
+                    onChange={(e) => setFloodFill(e.target.checked)}
+                  />
+                  <span>Flood fill connected landmass</span>
+                </label>
+              </div>
+              
+              <div style={{ fontSize: '11px', opacity: '0.8', marginTop: '10px' }}>
+                <div style={{ fontWeight: 'bold', marginBottom: '5px' }}>Legend:</div>
+                {(['usa', 'canada', 'europe', 'denmark', 'greenland', 'africa', 'centralAmerica'] as RegionType[]).map(region => {
+                  const colors: Record<RegionType, string> = {
+                    usa: '#ff0000',
+                    canada: '#ff6600',
+                    europe: '#0000ff',
+                    denmark: '#ff00ff',
+                    greenland: '#00ff00',
+                    africa: '#ffff00',
+                    centralAmerica: '#ff00aa',
+                  };
+                  return (
+                    <div key={region} style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '3px' }}>
+                      <div style={{ width: '15px', height: '15px', backgroundColor: colors[region], borderRadius: '2px' }}></div>
+                      <span>{region}</span>
+                    </div>
+                  );
+                })}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '5px' }}>
+                  <div style={{ width: '15px', height: '15px', backgroundColor: '#1e5bff', borderRadius: '2px' }}></div>
+                  <span>Ocean</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ width: '15px', height: '15px', backgroundColor: '#95a5a6', borderRadius: '2px' }}></div>
+                  <span>Unassigned land</span>
                 </div>
               </div>
             </>

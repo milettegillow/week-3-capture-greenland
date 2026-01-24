@@ -1,11 +1,14 @@
 import { HexCoord, TileType, Faction } from '../gameState';
 
+export type RegionType = 'usa' | 'canada' | 'europe' | 'denmark' | 'greenland' | 'africa' | 'centralAmerica';
+
 export interface JsonMapTile {
   q: number;
   r: number;
   terrain: TileType;
   country?: Faction; // Optional: sets initial owner for home regions
   color?: string; // Optional: hex color string (e.g. "#RRGGBB") for sampled pixel color
+  region?: RegionType; // Optional: geographic region tag (never set for ocean tiles)
 }
 
 export interface JsonMapUnit {
