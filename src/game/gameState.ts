@@ -374,8 +374,8 @@ export class GameState {
       const tile = this.getTile(neighbor);
       if (!tile) continue;
 
-      // Cannot move through ocean
-      if (tile.type === 'ocean') continue;
+      // Ocean tiles are now allowed (units convert to ships/ironclads)
+      // No restriction on ocean movement
 
       // Can move through flight paths, land, and home regions
       // Cannot move onto tile with friendly unit
@@ -421,10 +421,11 @@ export class GameState {
     }
 
     const targetTile = this.getTile(target);
-    if (!targetTile || targetTile.type === 'ocean') {
-      console.log('[GameState] moveUnit: FAIL - invalid target tile (ocean or missing)');
+    if (!targetTile) {
+      console.log('[GameState] moveUnit: FAIL - invalid target tile (missing)');
       return false;
     }
+    // Ocean tiles are now allowed - units can move onto ocean and convert to ships/ironclads
     
     console.log('[GameState] moveUnit: executing move');
 
@@ -672,11 +673,11 @@ export class GameState {
 
     this.units.push(newUnit);
 
-    // Reset cooldown to 2 turns
-    settlement.productionCooldown = 2;
-    cityTile.productionCooldown = 2; // Also update tile for rendering
+    // Reset cooldown to 6 turns (3 turns per side)
+    settlement.productionCooldown = 6;
+    cityTile.productionCooldown = 6; // Also update tile for rendering
 
-    console.log('[GameState] produceUnit: produced', unitType, 'at', spawnCoord, 'cooldown set to 2');
+    console.log('[GameState] produceUnit: produced', unitType, 'at', spawnCoord, 'cooldown set to 6');
     return true;
 
     console.log('[GameState] produceUnit: produced', unitType, 'at', spawnCoord, 'cooldown set to 2', 'unitId:', unitId);
@@ -1531,24 +1532,38 @@ export class GameState {
   }
 
   // Simple AI turn - move to random adjacent tile
-  executeAITurn(): void {
+  async executeAITurn(opts?: {
+    onBeforeUnitAct?: (unitId: string, coord: HexCoord) => Promise<void> | void;
+    onAfterUnitAct?: (unitId: string, coord: HexCoord) => Promise<void> | void;
+  }): Promise<void> {
     const aiFaction = this.getCurrentPlayer();
-    const aiUnit = this.units.find(
-      (u) => u.faction === aiFaction && u.health > 0 && u.type === 'army'
+    const aiUnits = this.units.filter(
+      (u) => u.faction === aiFaction && u.health > 0 && u.movementPoints >= 1
     );
 
-    if (!aiUnit || aiUnit.movementPoints < 1) return;
+    // Process each unit that can act
+    for (const aiUnit of aiUnits) {
+      // Call before callback
+      await opts?.onBeforeUnitAct?.(aiUnit.id, { ...aiUnit.coord });
 
-    // Get reachable adjacent tiles
-    const reachable = this.getReachableHexes(aiUnit);
-    
-    if (reachable.length > 0) {
-      // Pick a random reachable tile
-      const randomMove = reachable[Math.floor(Math.random() * reachable.length)];
-      const moved = this.moveUnit(aiUnit, randomMove);
-      if (!moved) {
-        console.log('[GameState] AI move failed for unit', aiUnit.id);
+      // Get reachable adjacent tiles
+      const reachable = this.getReachableHexes(aiUnit);
+      
+      if (reachable.length > 0) {
+        // Pick a random reachable tile
+        const randomMove = reachable[Math.floor(Math.random() * reachable.length)];
+        const moved = this.moveUnit(aiUnit, randomMove);
+        if (!moved) {
+          console.log('[GameState] AI move failed for unit', aiUnit.id);
+        }
       }
+
+      // Get unit after action (in case it moved or was removed)
+      const unitAfter = this.units.find(u => u.id === aiUnit.id);
+      const finalCoord = unitAfter ? unitAfter.coord : aiUnit.coord;
+
+      // Call after callback
+      await opts?.onAfterUnitAct?.(aiUnit.id, finalCoord);
     }
   }
 }

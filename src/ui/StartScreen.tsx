@@ -87,7 +87,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({ onStart }) => {
                 <h2 className="factionTitle">UNITED STATES</h2>
                 <p className="factionDescription">
                   A nation of ambition, momentum, and overwhelming presence.
-                  The United States approaches Greenland as a strategic opportunity: vast, remote, and rich with possibility.
+                  The United States approaches Greenland as a strategic opportunity.
                 </p>
                 
                 <div className="factionSection">

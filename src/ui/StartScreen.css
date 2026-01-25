@@ -104,8 +104,8 @@
 }
 
 .card {
-  width: 324px;
-  height: 486px;
+  width: 360px;
+  height: 540px;
   perspective: 1200px;
   cursor: pointer;
   outline: none;
@@ -170,30 +170,30 @@
 }
 
 .cardContent {
-  padding: 28px;
+  padding: 32px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   height: 100%;
   color: #2c1810;
 }
 
 .factionTitle {
   font-family: Georgia, 'Times New Roman', serif;
-  font-size: 26px;
+  font-size: 30px;
   font-weight: bold;
   margin: 0;
   text-align: center;
   color: #1a0f08;
   letter-spacing: 1.5px;
   border-bottom: 2px solid rgba(139, 90, 43, 0.4);
-  padding-bottom: 6px;
+  padding-bottom: 7px;
 }
 
 .factionDescription {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  font-size: 14px;
-  line-height: 1.35;
+  font-size: 15px;
+  line-height: 1.4;
   margin: 0;
   color: #3a2518;
 }
@@ -206,7 +206,7 @@
 
 .sectionTitle {
   font-family: Georgia, 'Times New Roman', serif;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: bold;
   margin: 0;
   color: #1a0f08;
@@ -215,10 +215,10 @@
 
 .factionList {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  font-size: 13px;
-  line-height: 1.35;
+  font-size: 14px;
+  line-height: 1.4;
   margin: 0;
-  padding-left: 20px;
+  padding-left: 22px;
   color: #3a2518;
 }
 
@@ -233,7 +233,7 @@
   text-align: center;
   margin: 0;
   color: #5a3a28;
-  padding: 6px 10px;
+  padding: 7px 7px;
   background: rgba(139, 90, 43, 0.1);
   border-left: 3px solid rgba(139, 90, 43, 0.4);
   border-radius: 4px;
@@ -242,9 +242,9 @@
 
 .ctaButton {
   margin-top: auto;
-  padding: 16px 24px;
+  padding: 18px 26px;
   font-family: Georgia, 'Times New Roman', serif;
-  font-size: 18px;
+  font-size: 19px;
   font-weight: bold;
   color: #fff;
   background: linear-gradient(135deg, #8b5a2b 0%, #6b4423 100%);

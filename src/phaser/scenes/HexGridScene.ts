@@ -1,15 +1,29 @@
 import { Scene } from 'phaser';
-import { HexCoord, Tile, Unit } from '../../game/gameState';
+import { HexCoord, Tile, Unit, Faction } from '../../game/gameState';
 import { axialToPixel } from '../../hex/hexMath';
 import { classifyTerrain } from '../../game/map/classifyTerrain';
+import { CameraDirector, Side } from '../camera/CameraDirector';
+import { preloadUnitAssets, getUnitTextureKey, getSettlementTextureKey, UnitDisplayMode } from '../assets/unitAssets';
+import { getUnitVisualConfig } from '../assets/unitVisualConfig';
+
+// Pan duration constants (matching CameraDirector)
+const PAN_DURATION_TURN = 900;
+const PAN_DURATION_UNIT = 650;
 
 export class HexGridScene extends Scene {
   private hexSize: number | null = null; // Must be set from map layout, no default
   private hexGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private cityLabels: Map<string, Phaser.GameObjects.Text> = new Map();
+  private settlementSprites: Map<string, Phaser.GameObjects.Sprite> = new Map();
   private unitContainers: Map<string, Phaser.GameObjects.Container> = new Map();
   private unitHitZones: Map<string, Phaser.GameObjects.Zone> = new Map();
+  private unitOutlineSprites: Map<string, Phaser.GameObjects.Sprite> = new Map();
+  private unitSelectionRings: Map<string, Phaser.GameObjects.Graphics> = new Map();
+  private unitGroundingShadows: Map<string, Phaser.GameObjects.Graphics> = new Map();
+  private unitBaseRings: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private reachableHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
+  private ownershipHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
+  private territoryHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private selectedHex: HexCoord | null = null;
   private selectedUnit: Unit | null = null;
   private selectedUnitId: string | null = null;
@@ -30,7 +44,6 @@ export class HexGridScene extends Scene {
   private debugGridGraphics: Phaser.GameObjects.Graphics | null = null; // Debug grid graphics layer
   private debugMarkers: Phaser.GameObjects.Graphics[] = []; // Debug marker graphics
   private hexHitZones: Map<string, Phaser.GameObjects.Polygon> = new Map(); // Polygon GameObjects for tile hit areas
-  private unitScaleLogged: boolean = false; // Track if unit scale has been logged (to avoid spam)
   private debugHitAreas: boolean = false; // Debug flag: show unit hit areas visually
   private unitHitAreaGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map(); // Debug graphics for unit hit areas
   private debugTerrain: boolean = false; // Debug flag: show terrain classification overlay
@@ -47,6 +60,10 @@ export class HexGridScene extends Scene {
   private calibrationOceanThreshold: number = 25; // Ocean classification threshold for calibration
   private manualTerrainMap: Map<string, 'ocean' | 'land'> = new Map(); // Manual terrain assignments: "q,r" -> terrain
   private regionMap: Map<string, string> = new Map(); // Region assignments: "q,r" -> region
+  private cameraDirector: CameraDirector | null = null; // Cinematic camera controller
+  private isDraggingCamera: boolean = false; // Track manual camera drag
+  private cameraDragStart: { x: number; y: number } | null = null; // Camera drag start position
+  private spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key for pan modifier
 
   public getBackgroundImage(): Phaser.GameObjects.Image | null {
     return this.backgroundImage;
@@ -114,7 +131,8 @@ export class HexGridScene extends Scene {
       console.warn('[HexGridScene] Cannot draw grid bounds: hexSize not set');
       return;
     }
-    const pixels = corners.map(c => axialToPixel(c.q, c.r, this.hexSize, this.offsetX, this.offsetY));
+    const hexSize = this.hexSize; // Type narrowing
+    const pixels = corners.map(c => axialToPixel(c.q, c.r, hexSize, this.offsetX, this.offsetY));
     
     // Draw bounding box outline
     const graphics = this.add.graphics();
@@ -224,6 +242,25 @@ export class HexGridScene extends Scene {
     this.tiles = tiles;
     this.units = units;
     this.hasFittedCamera = false; // Reset so camera fits on new map
+    
+    // Initialize CameraDirector if not already done
+    if (!this.cameraDirector && this.hexSize !== null) {
+      this.cameraDirector = new CameraDirector(
+        this,
+        this.cameras.main,
+        this.hexSize,
+        this.offsetX,
+        this.offsetY,
+        () => this.tiles,
+        () => this.units
+      );
+      
+      // Set camera world bounds based on map extents
+      this.updateCameraBounds();
+    } else if (this.cameraDirector) {
+      // Update bounds if camera director already exists
+      this.updateCameraBounds();
+    }
     
     // Log hex configuration once when map is set
     if (tiles.length > 0) {
@@ -397,6 +434,21 @@ export class HexGridScene extends Scene {
     if (!this.hasFittedCamera) {
       this.fitCameraToOverlay();
       this.hasFittedCamera = true;
+      
+      // Set camera bounds for CameraDirector
+      if (this.cameraDirector) {
+        const bounds = this.computeOverlayWorldBounds();
+        if (bounds) {
+          const padX = bounds.width * 0.05;
+          const padY = bounds.height * 0.05;
+          this.cameraDirector.setWorldBounds({
+            x: bounds.x - padX,
+            y: bounds.y - padY,
+            width: bounds.width + 2 * padX,
+            height: bounds.height + 2 * padY,
+          });
+        }
+      }
     }
   }
 
@@ -502,6 +554,11 @@ export class HexGridScene extends Scene {
     }
   }
 
+  preload() {
+    // Preload unit and settlement assets
+    preloadUnitAssets(this);
+  }
+
   create() {
     // Set up camera
     this.cameras.main.setBackgroundColor(0x1a1a2e);
@@ -515,13 +572,80 @@ export class HexGridScene extends Scene {
     this.input.on('pointerup', () => {
       this.isDraggingRegion = false;
       this.lastPaintedHexKey = null;
+      this.isDraggingCamera = false;
+      this.cameraDragStart = null;
     });
+    
+    // Setup Space key for pan modifier
+    this.spaceKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE) || null;
+    
+    // Setup manual camera controls (drag and zoom)
+    this.setupCameraControls();
     
     // Log debug flags on scene creation
     console.log('[HexGridScene] Scene created with debug flags:', {
       debugMap: this.debugMap,
       debugGrid: this.debugGrid,
       debugHitAreas: this.debugHitAreas,
+    });
+  }
+
+  /**
+   * Setup manual camera controls (Space+drag or right-click drag to pan, wheel to zoom)
+   */
+  private setupCameraControls(): void {
+    const camera = this.cameras.main;
+
+    // Mouse wheel zoom with clamping
+    this.input.on('wheel', (_pointer: Phaser.Input.Pointer, _gameObjects: any[], _deltaX: number, deltaY: number, _deltaZ: number) => {
+      // Cancel cinematic if user manually zooms
+      if (this.cameraDirector && this.cameraDirector.isActive()) {
+        this.cameraDirector.cancelCinematic();
+      }
+
+      const zoomDelta = -deltaY * 0.001;
+      const MIN_ZOOM = 0.1;
+      const MAX_ZOOM = 4.5;
+      const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom + zoomDelta));
+      camera.setZoom(newZoom);
+    });
+
+    // Pan controls: Space + left drag OR right-click drag
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      // Check if we should start panning:
+      // (A) Space is held + left mouse button, OR
+      // (B) Right mouse button (no modifier needed)
+      const shouldPan = 
+        (this.spaceKey?.isDown && pointer.leftButtonDown()) ||
+        pointer.rightButtonDown();
+      
+      if (shouldPan) {
+        this.isDraggingCamera = true;
+        this.cameraDragStart = {
+          x: pointer.worldX,
+          y: pointer.worldY,
+        };
+        
+        // Cancel cinematic if user manually drags
+        if (this.cameraDirector && this.cameraDirector.isActive()) {
+          this.cameraDirector.cancelCinematic();
+        }
+      }
+    });
+
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (this.isDraggingCamera && this.cameraDragStart && pointer.isDown) {
+        const deltaX = this.cameraDragStart.x - pointer.worldX;
+        const deltaY = this.cameraDragStart.y - pointer.worldY;
+        
+        camera.scrollX += deltaX;
+        camera.scrollY += deltaY;
+        
+        this.cameraDragStart = {
+          x: pointer.worldX,
+          y: pointer.worldY,
+        };
+      }
     });
   }
 
@@ -546,9 +670,14 @@ export class HexGridScene extends Scene {
     // Clear existing graphics
     this.hexGraphics.forEach((g) => g.destroy());
     this.cityLabels.forEach((l) => l.destroy());
+    this.settlementSprites.forEach((s) => s.destroy());
     this.unitContainers.forEach((c) => c.destroy());
     this.unitHitZones.forEach((z) => z.destroy());
     this.unitHitAreaGraphics.forEach((g) => g.destroy());
+    this.unitOutlineSprites.forEach((s) => s.destroy());
+    this.unitSelectionRings.forEach((g) => g.destroy());
+    this.unitGroundingShadows.forEach((g) => g.destroy());
+    this.unitBaseRings.forEach((g) => g.destroy());
     this.hexHitZones.forEach((poly) => {
       // Clean up debug outline if it exists
       if ((poly as any).debugOutline) {
@@ -557,6 +686,8 @@ export class HexGridScene extends Scene {
       poly.destroy();
     });
     this.reachableHighlightGraphics.forEach((g) => g.destroy());
+    this.ownershipHighlightGraphics.forEach((g) => g.destroy());
+    this.territoryHighlightGraphics.forEach((g) => g.destroy());
     this.debugMarkers.forEach((g) => g.destroy());
     this.hexOutlineGraphics.forEach((g) => g.destroy());
     if (this.gridBoundsGraphics) {
@@ -577,15 +708,18 @@ export class HexGridScene extends Scene {
     }
     this.hexGraphics.clear();
     this.cityLabels.clear();
+    this.settlementSprites.clear();
     this.unitContainers.clear();
     this.unitHitZones.clear();
     this.unitHitAreaGraphics.clear();
+    this.unitOutlineSprites.clear();
+    this.unitSelectionRings.clear();
     this.hexHitZones.clear();
     this.reachableHighlightGraphics.clear();
+    this.ownershipHighlightGraphics.clear();
+    this.territoryHighlightGraphics.clear();
     this.debugMarkers = [];
     this.hexOutlineGraphics.clear();
-    // Reset unit scale logging flag so it logs again after redraw
-    this.unitScaleLogged = false;
 
     // Create interactive hit areas for all tiles (invisible but clickable)
     this.tiles.forEach((tile) => {
@@ -599,33 +733,58 @@ export class HexGridScene extends Scene {
       console.log('[HexGridScene] redraw() completed with debugRegion enabled. Region overlay should be visible.');
     }
     
-    // Draw city labels
+    // Draw settlement sprites
     this.tiles.forEach((tile) => {
-      // Draw city label if it's a city
       if (tile.type === 'city') {
         const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
         const key = `city-${tile.coord.q},${tile.coord.r}`;
-        const label = this.add.text(x, y + this.hexSize! * 0.35, 'City', {
-          fontSize: '10px',
-          color: '#ffffff',
-          fontFamily: 'Arial',
-          fontStyle: 'bold',
-          backgroundColor: '#2c3e50',
-          padding: { x: 4, y: 2 },
-        });
-        label.setOrigin(0.5, 0);
-        label.setDepth(5);
-        this.cityLabels.set(key, label);
+        
+        // Draw settlement sprite if owner exists
+        if (tile.owner && this.hexSize !== null) {
+          // Determine if settlement is in Greenland
+          const isInGreenland = tile.region === 'greenland';
+          
+          // Get settlement texture key
+          const textureKey = getSettlementTextureKey({
+            faction: tile.owner,
+            isInGreenland,
+          });
+          
+          // Remove old sprite if exists
+          const oldSprite = this.settlementSprites.get(key);
+          if (oldSprite) {
+            oldSprite.destroy();
+          }
+          
+          // Check if texture is loaded
+          if (this.textures.exists(textureKey)) {
+            // Create settlement sprite
+            const settlementSprite = this.add.sprite(x, y, textureKey);
+            settlementSprite.setOrigin(0.5, 0.5);
+            settlementSprite.setDepth(4); // Above hex tiles and ownership highlights (depth 3)
+            
+            // Scale to fit hex size - make settlements much bigger
+            const hexHeight = 2 * this.hexSize;
+            const targetHeight = 1.5 * hexHeight; // Increased from 0.8 to 1.2 for much bigger settlements
+            const spriteHeight = settlementSprite.height || 40;
+            const scale = targetHeight / spriteHeight;
+            settlementSprite.setScale(scale);
+            
+            this.settlementSprites.set(key, settlementSprite);
+          }
+        }
+        
+        // City label removed - settlement sprites are clear enough
       }
     });
 
-    // Draw hex tiles in debug mode or calibration preview modes
-    if (this.debugMap || this.calibrationPreviewMode !== 'color') {
+    // Draw hex tiles - always draw in gameplay mode (for outlines), and in debug/calibration modes
+    // In gameplay mode, we draw black outlines only (no fills)
       this.tiles.forEach((tile) => {
         this.createHex(tile);
       });
       
-      // Log terrain preview status if in terrain mode
+    // Only log terrain preview status if in terrain mode
       if (this.calibrationPreviewMode === 'terrain') {
         const hasImageData = !!this.imageData;
         const hasImageSamplingConfig = !!this.imageSamplingConfig;
@@ -654,7 +813,6 @@ export class HexGridScene extends Scene {
           console.log('[calibrateMap] terrain preview counts', { ocean: oceanCount, land: landCount, threshold: this.calibrationOceanThreshold });
         } else {
           console.warn('[calibrateMap] terrain preview mode but imageData or imageSamplingConfig missing!', { hasImageData, hasImageSamplingConfig });
-        }
       }
     }
     
@@ -1030,13 +1188,42 @@ export class HexGridScene extends Scene {
     isReachable: boolean = false
   ): void {
     // In gameplay mode (non-debug), don't draw fills - overlay is primary visual
-    // Only draw outlines in debug mode, calibration preview modes, or for selection/reachability
+    // But always draw black outlines to show the hex grid
     const isCalibrationPreview = this.calibrationPreviewMode === 'terrain' || this.calibrationPreviewMode === 'manual' || this.calibrationPreviewMode === 'region';
-    if (!this.debugMap && !isCalibrationPreview && !isSelected && !isReachable) {
-      return; // Skip drawing invisible tiles
-    }
+    const isGameplayMode = !this.debugMap && !isCalibrationPreview && !isSelected && !isReachable;
     
     const points = this.getHexPoints(x, y);
+    
+    // In normal gameplay mode, draw black outlines only (no fills)
+    // But only if the hex is within the map overlay bounds (if overlay exists)
+    if (isGameplayMode) {
+      // Check if hex is within overlay bounds (if overlay exists)
+      if (this.mapOverlayImage) {
+        const overlayBounds = this.computeOverlayWorldBounds();
+        if (overlayBounds) {
+          // Check if hex center is within overlay bounds (with small padding for hexes on the edge)
+          const hexRadius = this.hexSize || 25;
+          const padding = hexRadius * 0.5; // Small padding to include hexes partially on the edge
+          if (x < overlayBounds.x - padding || 
+              x > overlayBounds.x + overlayBounds.width + padding ||
+              y < overlayBounds.y - padding || 
+              y > overlayBounds.y + overlayBounds.height + padding) {
+            return; // Hex is outside overlay bounds, don't draw
+          }
+        }
+      }
+      
+      graphics.lineStyle(1, 0x3b332b, 0.35); // Hex grid outline, 1px thick, color #3b332b, 35% opacity
+      graphics.setBlendMode(Phaser.BlendModes.OVERLAY); // Overlay blend mode
+      graphics.beginPath();
+      graphics.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        graphics.lineTo(points[i].x, points[i].y);
+      }
+      graphics.closePath();
+      graphics.strokePath();
+      return; // Skip the rest for normal gameplay mode
+    }
     
     // In terrain preview mode, use solid terrain colors with distinct fills and outlines
     if (this.calibrationPreviewMode === 'terrain' && this.imageData && this.imageSamplingConfig && !isSelected && !isReachable) {
@@ -1174,17 +1361,19 @@ export class HexGridScene extends Scene {
       graphics.strokePath();
     }
     
-    // Draw city marker if it's a city
-    if (tile.type === 'city') {
-      // Draw flag pole
-      graphics.lineStyle(2, 0x2c3e50, 1);
-      graphics.lineBetween(x, y - this.hexSize * 0.6, x, y - this.hexSize * 0.3);
-      
-      // Draw flag
-      const flagColor = tile.owner === 'denmark' ? 0xe74c3c : 0x3498db;
-      graphics.fillStyle(flagColor, 1);
-      graphics.fillRect(x, y - this.hexSize * 0.5, this.hexSize * 0.3, this.hexSize * 0.2);
+    // Settlement sprites are drawn separately in redraw() method
+    // This method only draws hex tile graphics, not city markers
+  }
+
+  /**
+   * Determine unit display mode based on current tile terrain
+   */
+  private getUnitDisplayMode(unit: Unit): UnitDisplayMode {
+    const tile = this.tiles.find(t => t.coord.q === unit.coord.q && t.coord.r === unit.coord.r);
+    if (tile && tile.type === 'ocean') {
+      return 'ocean';
     }
+    return 'land';
   }
 
   private drawUnit(unit: Unit): void {
@@ -1198,137 +1387,137 @@ export class HexGridScene extends Scene {
     const { x, y } = this.axialToPixel(unit.coord.q, unit.coord.r);
     const key = `unit-${unit.id}`;
     
-    // Remove old unit container if exists
+    // Remove old unit container and related sprites if exists
     const oldContainer = this.unitContainers.get(key);
     if (oldContainer) {
       oldContainer.destroy();
     }
+    const oldOutline = this.unitOutlineSprites.get(key);
+    if (oldOutline) {
+      oldOutline.destroy();
+    }
+    const oldRing = this.unitSelectionRings.get(key);
+    if (oldRing) {
+      oldRing.destroy();
+    }
+    const oldShadow = this.unitGroundingShadows.get(key);
+    if (oldShadow) {
+      oldShadow.destroy();
+    }
+    const oldBaseRing = this.unitBaseRings.get(key);
+    if (oldBaseRing) {
+      oldBaseRing.destroy();
+    }
     
+    // Determine display mode (land vs ocean)
+    const displayMode = this.getUnitDisplayMode(unit);
+    
+    // Get texture key for unit sprite
+    const textureKey = getUnitTextureKey({
+      faction: unit.faction,
+      unitType: unit.type,
+      displayMode,
+    });
+    
+    // Check if texture is loaded
+    if (!this.textures.exists(textureKey)) {
+      console.warn(`[HexGridScene] Unit texture not loaded: ${textureKey}, falling back to graphics`);
+      // Fallback to old graphics rendering if texture not loaded
+    const container = this.add.container(x, y);
+    this.unitContainers.set(key, container);
+      this.drawUnitFallback(unit, container);
+      return;
+    }
+    
+    // Get visual config for this unit type
+    const visualConfig = getUnitVisualConfig(textureKey);
+    
+    // Compute scale to fit hex size
+    const hexHeight = 2 * this.hexSize;
+    const targetHeight = 1.5 * hexHeight;
+    const sourceImage = this.textures.get(textureKey).getSourceImage();
+    const baseSpriteHeight = sourceImage.height || 30;
+    const scale = targetHeight / baseSpriteHeight;
+    
+    // Create container at hex center
     const container = this.add.container(x, y);
     this.unitContainers.set(key, container);
     container.setDepth(10);
     
-    // Base unit size (reference dimensions before scaling)
-    const baseWidth = 40;
-    const baseHeight = 30;
+    // Get sprite dimensions for shadow/ring calculations
+    const spriteWidth = sourceImage.width || 40;
+    const spriteHeight = sourceImage.height || 30;
+    const baseWidth = spriteWidth * scale * visualConfig.hitAreaWidth;
+    const baseHeight = spriteHeight * scale * visualConfig.hitAreaHeight;
+    const baseY = 0; // Base is at origin (container center)
     
-    // Compute target size based on hexSize
-    // For pointy-top hexes: width ≈ sqrt(3) * hexSize, height ≈ 2 * hexSize
-    // Target: unit should fit exactly inside one hex (slightly smaller to ensure it fits)
-    // Use 0.9x hex height as target to ensure unit fits nicely within hex boundaries
-    const hexHeight = 2 * this.hexSize; // Height of pointy-top hex
-    const targetHeight = 0.9 * hexHeight; // Unit height = 0.9 * hex height (fits exactly inside)
-    const hexWidth = Math.sqrt(3) * this.hexSize; // Width of pointy-top hex
-    const targetWidth = 0.9 * hexWidth; // Unit width = 0.9 * hex width (fits exactly inside)
+    // Create grounding shadow (elliptical, below everything)
+    const shadow = this.add.graphics();
+    shadow.setDepth(7); // Below sprites but above hex tiles
+    const shadowColor = 0x2c1810; // Dark brown
+    const shadowOpacity = 0.25; // 25% opacity
+    // Shadow is slightly larger and offset downward
+    const shadowWidth = baseWidth * 1.2;
+    const shadowHeight = baseHeight * 0.8;
+    const shadowOffsetY = baseHeight * 0.15; // Slight downward offset
+    shadow.fillStyle(shadowColor, shadowOpacity);
+    shadow.fillEllipse(0, baseY + shadowOffsetY, shadowWidth, shadowHeight);
+    container.add(shadow);
+    this.unitGroundingShadows.set(key, shadow);
     
-    // Compute scale factor from base size to target size
-    // Use height as primary dimension to ensure unit fits vertically
-    const scale = targetHeight / baseHeight;
+    // Create subtle base ring (always visible, brighter when selected)
+    const baseRing = this.add.graphics();
+    baseRing.setDepth(8); // Below sprites but above shadow
+    const isSelected = this.selectedUnitId === unit.id;
+    const ringOpacity = isSelected ? 0.3 : 0.12; // Brighter when selected
+    const ringColor = unit.faction === 'denmark' ? 0xe74c3c : 0x3498db;
+    baseRing.lineStyle(1, ringColor, ringOpacity);
+    baseRing.strokeEllipse(0, baseY, baseWidth, baseHeight);
+    container.add(baseRing);
+    this.unitBaseRings.set(key, baseRing);
     
-    // Log scaling computation (once per unit type to avoid spam)
-    if (!this.unitScaleLogged) {
-      console.log('[HexGridScene] Unit scale computed:', {
-        hexSize: this.hexSize,
-        hexHeight,
-        hexWidth,
-        targetHeight,
-        targetWidth,
-        baseHeight,
-        baseWidth,
-        scale,
-      });
-      this.unitScaleLogged = true;
-    }
+    // Create outline/shadow sprite (behind main sprite)
+    const outlineSprite = this.add.sprite(0, 0, textureKey);
+    outlineSprite.setOrigin(visualConfig.originX, visualConfig.originY);
+    outlineSprite.setScale(scale * visualConfig.outlineScale);
+    outlineSprite.setTint(0x000000); // Black tint for shadow
+    outlineSprite.setAlpha(visualConfig.outlineAlpha);
+    outlineSprite.setDepth(9); // Behind main sprite
+    container.add(outlineSprite);
+    this.unitOutlineSprites.set(key, outlineSprite);
     
-    // Draw unit background (rectangle) - use base dimensions, will be scaled
-    const bg = this.add.graphics();
-    const bgWidth = baseWidth;
-    const bgHeight = baseHeight;
-    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : 0x3498db, 0.9);
-    bg.fillRoundedRect(-bgWidth / 2, -bgHeight / 2, bgWidth, bgHeight, 4);
-    // Selected unit gets a clear red outline
-    if (this.selectedUnitId === unit.id) {
-      bg.lineStyle(3, 0xff0000, 1);
-    } else {
-      bg.lineStyle(2, 0x2c3e50, 1);
-    }
-    bg.strokeRoundedRect(-bgWidth / 2, -bgHeight / 2, bgWidth, bgHeight, 4);
-    container.add(bg);
+    // Create main sprite with base-anchored origin
+    const sprite = this.add.sprite(0, 0, textureKey);
+    sprite.setOrigin(visualConfig.originX, visualConfig.originY);
+    sprite.setScale(scale);
+    sprite.setDepth(10);
+    container.add(sprite);
     
-    // Draw flag emoji or colored rectangle (centered on unit)
-    const flagColor = unit.faction === 'denmark' ? 0xff0000 : 0x0000ff;
-    const flagRect = this.add.graphics();
-    const flagWidth = 10;
-    const flagHeight = 8;
-    // Center flag: x = -width/2, y = -height/2
-    const flagX = -flagWidth / 2;
-    const flagY = -flagHeight / 2;
-    flagRect.fillStyle(flagColor, 1);
-    flagRect.fillRect(flagX, flagY, flagWidth, flagHeight);
-    if (unit.faction === 'usa') {
-      // Simple USA flag pattern (white stripes)
-      flagRect.fillStyle(0xffffff, 1);
-      flagRect.fillRect(flagX, flagY, flagWidth, 2);
-      flagRect.fillRect(flagX, flagY + flagHeight - 2, flagWidth, 2);
-    }
-    container.add(flagRect);
+    // Selection ring is now handled by base ring (brightness changes when selected)
+    // Keep selectionRings map for cleanup but don't create separate selection ring
     
-    // Add unit type label
-    const label = this.add.text(5, -8, unit.type.toUpperCase(), {
-      fontSize: '10px',
-      color: '#ffffff',
-      fontFamily: 'Arial',
-      fontStyle: 'bold',
-    });
-    container.add(label);
-    
-    // Add health indicator for army
-    if (unit.type === 'army') {
-      const healthText = this.add.text(5, 5, `HP: ${unit.health}/${unit.maxHealth}`, {
-        fontSize: '8px',
-        color: '#ffffff',
-        fontFamily: 'Arial',
-      });
-      container.add(healthText);
-    }
-    
-    // Add settler icon
-    if (unit.type === 'settler') {
-      const settlerIcon = this.add.text(-12, 8, '🏠', {
-        fontSize: '12px',
-      });
-      container.add(settlerIcon);
-    }
-    
-    // Scale the entire container to fit hex size
-    container.setScale(scale);
-    
-    // Robust hit target: a Zone on top (containers can be flaky for input)
-    // Use a small circular hit area based on hexSize so it doesn't steal clicks from adjacent tiles
+    // Create hit area matching brass base (ellipse at bottom of sprite)
     const oldZone = this.unitHitZones.get(key);
     if (oldZone) oldZone.destroy();
     
-    // Compute hit radius based on hexSize (small enough to not interfere with adjacent tile clicks)
-    const hitRadius = this.hexSize * 0.6; // 60% of hexSize for clickable area
+    // Compute hit area dimensions based on sprite and config (reuse baseWidth/baseHeight from above)
+    const hitAreaWidth = baseWidth;
+    const hitAreaHeight = baseHeight;
     
     // Create zone at unit position (hex center)
-    const zone = this.add.zone(x, y, hitRadius * 2, hitRadius * 2);
-    zone.setDepth(20); // Above hex tiles (depth 1) and unit containers (depth 10)
+    const zone = this.add.zone(x, y, hitAreaWidth * 2, hitAreaHeight * 2);
+    zone.setDepth(20); // Above hex tiles and unit containers
     
-    // Use circular hit area centered at (0, 0) relative to zone (zone is at hex center)
-    const circle = new Phaser.Geom.Circle(0, 0, hitRadius);
-    zone.setInteractive(circle, Phaser.Geom.Circle.Contains);
+    // Use elliptical hit area positioned at base (centered at container origin)
+    const ellipse = new Phaser.Geom.Ellipse(0, baseY, hitAreaWidth, hitAreaHeight);
+    zone.setInteractive(ellipse, Phaser.Geom.Ellipse.Contains);
     if (zone.input) {
       zone.input.cursor = 'pointer';
     }
     this.assertInteractiveOK(zone, `unit-hit-zone-${key}`);
     
-    // Log hit area info once per unit
-    console.log(`[HexGridScene] unit hitArea radius=${hitRadius.toFixed(2)} hexSize=${this.hexSize} unitId=${unit.id}`);
-    
-    zone.on('pointerdown', (pointer: Phaser.Input.Pointer, localX: number, localY: number, event: Phaser.Types.Input.EventData) => {
+    zone.on('pointerdown', (_pointer: Phaser.Input.Pointer, _localX: number, _localY: number, event: Phaser.Types.Input.EventData) => {
       console.log('[HexGridScene] unit-clicked:', unit.id, 'at', unit.coord);
-      // Stop propagation so hex doesn't also fire
       event.stopPropagation();
       this.events.emit('unit-clicked', unit.id);
     });
@@ -1340,11 +1529,49 @@ export class HexGridScene extends Scene {
       if (oldDebugGraphics) oldDebugGraphics.destroy();
       
       const debugGraphics = this.add.graphics();
-      debugGraphics.setDepth(21); // Above unit hit zones
-      debugGraphics.lineStyle(2, 0x00ff00, 1); // Bright green circle
-      debugGraphics.strokeCircle(x, y, hitRadius);
+      debugGraphics.setDepth(21);
+      debugGraphics.lineStyle(2, 0x00ff00, 1);
+      debugGraphics.strokeEllipse(x, y + baseY, hitAreaWidth, hitAreaHeight);
       this.unitHitAreaGraphics.set(key, debugGraphics);
     }
+  }
+
+  /**
+   * Fallback unit rendering using graphics (if sprite textures not loaded)
+   */
+  private drawUnitFallback(unit: Unit, container: Phaser.GameObjects.Container): void {
+    if (this.hexSize === null) return;
+    
+    const baseWidth = 40;
+    const baseHeight = 30;
+    const hexHeight = 2 * this.hexSize;
+    const targetHeight = 0.9 * hexHeight;
+    const scale = targetHeight / baseHeight;
+    
+    // Draw unit background
+    const bg = this.add.graphics();
+    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : 0x3498db, 0.9);
+    bg.fillRoundedRect(-baseWidth / 2, -baseHeight / 2, baseWidth, baseHeight, 4);
+    if (this.selectedUnitId === unit.id) {
+      bg.lineStyle(3, 0xff0000, 1);
+    } else {
+      bg.lineStyle(2, 0x2c3e50, 1);
+    }
+    bg.strokeRoundedRect(-baseWidth / 2, -baseHeight / 2, baseWidth, baseHeight, 4);
+    container.add(bg);
+    
+    // Add unit type label
+    const label = this.add.text(5, -8, unit.type.toUpperCase(), {
+      fontSize: '10px',
+      color: '#ffffff',
+      fontFamily: 'Arial',
+      fontStyle: 'bold',
+    });
+    container.add(label);
+    
+    // Health indicator removed per user request
+    
+    container.setScale(scale);
   }
 
   /**
@@ -1886,8 +2113,13 @@ export class HexGridScene extends Scene {
     const zoomY = viewportHeight / (bounds.height + 2 * padY);
     const computedZoom = Math.min(zoomX, zoomY);
 
-    // Clamp zoom to reasonable limits
-    const zoom = Math.max(0.1, Math.min(2.0, computedZoom));
+    // Make camera start 4x more zoomed-in than fit-to-screen
+    const desiredZoom = computedZoom * 4;
+
+    // Clamp zoom to reasonable limits (increased MAX_ZOOM to allow 4x zoom)
+    const MIN_ZOOM = 0.1;
+    const MAX_ZOOM = 4.5;
+    const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, desiredZoom));
 
     // Set camera bounds with padding
     camera.setBounds(
@@ -1985,6 +2217,199 @@ export class HexGridScene extends Scene {
     });
   }
 
+  /**
+   * Add highlights for owned tiles of a specific settlement (additive, doesn't clear existing)
+   */
+  private addOwnershipHighlights(ownedHexKeys: Set<string>): void {
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot highlight owned tiles: hexSize not set');
+      return;
+    }
+    
+    // Draw blue overlay on each owned hex (only if not already highlighted)
+    ownedHexKeys.forEach((hexKey) => {
+      // Skip if already highlighted
+      if (this.ownershipHighlightGraphics.has(hexKey)) {
+        return;
+      }
+      
+      const [q, r] = hexKey.split(',').map(Number);
+      const { x, y } = this.axialToPixel(q, r);
+      const points = this.getHexPoints(x, y);
+      
+      const graphics = this.add.graphics();
+      graphics.setDepth(3); // Above hex tiles but below units
+      graphics.fillStyle(0x3498db, 0.3); // Blue with 30% opacity
+      graphics.beginPath();
+      graphics.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        graphics.lineTo(points[i].x, points[i].y);
+      }
+      graphics.closePath();
+      graphics.fillPath();
+      
+      this.ownershipHighlightGraphics.set(hexKey, graphics);
+    });
+  }
+
+  /**
+   * Sync ownership highlights based on all US settlements in Greenland
+   * This should be called whenever settlements are created, captured, or tiles are updated
+   */
+  public syncOwnershipHighlights(settlements: Array<{ coord: HexCoord; owner: Faction; ownedHexes: Set<string> }>): void {
+    if (this.hexSize === null) {
+      return;
+    }
+
+    // Collect all hexes that should be highlighted (US settlements in Greenland)
+    const shouldHighlight = new Set<string>();
+    const usGreenlandSettlements = settlements.filter(s => {
+      // Check if settlement is in Greenland by looking at the tile
+      const tile = this.tiles.find(t => t.coord.q === s.coord.q && t.coord.r === s.coord.r);
+      return s.owner === 'usa' && tile && tile.region === 'greenland';
+    });
+
+    usGreenlandSettlements.forEach(s => {
+      s.ownedHexes.forEach(hexKey => shouldHighlight.add(hexKey));
+    });
+
+    // Remove highlights for hexes that should no longer be highlighted
+    const toRemove: string[] = [];
+    this.ownershipHighlightGraphics.forEach((_, hexKey) => {
+      if (!shouldHighlight.has(hexKey)) {
+        toRemove.push(hexKey);
+      }
+    });
+    toRemove.forEach(hexKey => {
+      const graphics = this.ownershipHighlightGraphics.get(hexKey);
+      if (graphics) {
+        graphics.destroy();
+        this.ownershipHighlightGraphics.delete(hexKey);
+      }
+    });
+
+    // Add highlights for hexes that should be highlighted but aren't yet
+    shouldHighlight.forEach(hexKey => {
+      if (!this.ownershipHighlightGraphics.has(hexKey)) {
+        const [q, r] = hexKey.split(',').map(Number);
+        const { x, y } = this.axialToPixel(q, r);
+        const points = this.getHexPoints(x, y);
+        
+        const graphics = this.add.graphics();
+        graphics.setDepth(3); // Above hex tiles but below units
+        graphics.fillStyle(0x3498db, 0.3); // Blue with 30% opacity
+        graphics.beginPath();
+        graphics.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i++) {
+          graphics.lineTo(points[i].x, points[i].y);
+        }
+        graphics.closePath();
+        graphics.fillPath();
+        
+        this.ownershipHighlightGraphics.set(hexKey, graphics);
+      }
+    });
+  }
+
+  /**
+   * Highlight owned tiles for a settlement with blue overlay
+   * @deprecated Use syncOwnershipHighlights instead for persistent highlights
+   */
+  public highlightOwnedTiles(ownedHexKeys: Set<string>): void {
+    // For backwards compatibility, just add highlights (additive)
+    this.addOwnershipHighlights(ownedHexKeys);
+  }
+
+  /**
+   * Sync territory highlights: US territory in blue, Denmark territory in red, Greenland in red
+   */
+  public syncTerritoryHighlights(tiles: Tile[], getTileOwner: (coord: HexCoord) => Faction | null): void {
+    if (this.hexSize === null) {
+      return;
+    }
+
+    // Determine which hexes should be highlighted and with what color
+    const shouldHighlight = new Map<string, number>(); // hexKey -> color (0xe74c3c for red, 0x3498db for blue)
+    
+    tiles.forEach(tile => {
+      const hexKey = `${tile.coord.q},${tile.coord.r}`;
+      
+      // Greenland tiles are always red (overrides other colors)
+      if (tile.region === 'greenland') {
+        shouldHighlight.set(hexKey, 0xe74c3c); // Red
+        return;
+      }
+      
+      // Explicitly handle home tiles
+      if (tile.type === 'denmarkHome') {
+        shouldHighlight.set(hexKey, 0xe74c3c); // Red
+        return;
+      }
+      if (tile.type === 'usaHome') {
+        shouldHighlight.set(hexKey, 0x3498db); // Blue
+        return;
+      }
+      
+      // Check tile owner (from getTileOwner or tile.owner)
+      const owner = getTileOwner(tile.coord) || tile.owner;
+      
+      if (owner === 'usa') {
+        shouldHighlight.set(hexKey, 0x3498db); // Blue
+      } else if (owner === 'denmark') {
+        shouldHighlight.set(hexKey, 0xe74c3c); // Red
+      }
+    });
+
+    // Remove highlights for hexes that should no longer be highlighted
+    const toRemove: string[] = [];
+    this.territoryHighlightGraphics.forEach((_, hexKey) => {
+      if (!shouldHighlight.has(hexKey)) {
+        toRemove.push(hexKey);
+      }
+    });
+    toRemove.forEach(hexKey => {
+      const graphics = this.territoryHighlightGraphics.get(hexKey);
+      if (graphics) {
+        graphics.destroy();
+        this.territoryHighlightGraphics.delete(hexKey);
+      }
+    });
+
+    // Add or update highlights for hexes that should be highlighted
+    shouldHighlight.forEach((color, hexKey) => {
+      // Check if we need to update the color (in case it changed)
+      const existingGraphics = this.territoryHighlightGraphics.get(hexKey);
+      if (existingGraphics) {
+        // Check if color changed
+        const existingColor = (existingGraphics as any)._territoryColor;
+        if (existingColor === color) {
+          return; // No change needed
+        }
+        // Color changed, destroy and recreate
+        existingGraphics.destroy();
+        this.territoryHighlightGraphics.delete(hexKey);
+      }
+      
+      const [q, r] = hexKey.split(',').map(Number);
+      const { x, y } = this.axialToPixel(q, r);
+      const points = this.getHexPoints(x, y);
+      
+      const graphics = this.add.graphics();
+      graphics.setDepth(2.5); // Below ownership highlights (3) but above hex tiles
+      graphics.fillStyle(color, 0.3); // 30% opacity
+      graphics.beginPath();
+      graphics.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        graphics.lineTo(points[i].x, points[i].y);
+      }
+      graphics.closePath();
+      graphics.fillPath();
+      
+      // Store color for future comparison
+      (graphics as any)._territoryColor = color;
+      this.territoryHighlightGraphics.set(hexKey, graphics);
+    });
+  }
 
   public highlightHex(hex: HexCoord | null, selectedUnit: Unit | null = null, reachableHexes: HexCoord[] = []): void {
     // Clear previous reachable highlights
@@ -2031,9 +2456,17 @@ export class HexGridScene extends Scene {
     this.unitContainers.forEach((c) => c.destroy());
     this.unitHitZones.forEach((z) => z.destroy());
     this.unitHitAreaGraphics.forEach((g) => g.destroy());
+    this.unitOutlineSprites.forEach((s) => s.destroy());
+    this.unitSelectionRings.forEach((g) => g.destroy());
+    this.unitGroundingShadows.forEach((g) => g.destroy());
+    this.unitBaseRings.forEach((g) => g.destroy());
     this.unitContainers.clear();
     this.unitHitZones.clear();
     this.unitHitAreaGraphics.clear();
+    this.unitOutlineSprites.clear();
+    this.unitSelectionRings.clear();
+    this.unitGroundingShadows.clear();
+    this.unitBaseRings.clear();
     units.forEach((u) => {
       if (u.health > 0) {
         this.drawUnit(u);
@@ -2052,8 +2485,10 @@ export class HexGridScene extends Scene {
     // Redraw tiles
     this.hexGraphics.forEach((g) => g.destroy());
     this.cityLabels.forEach((l) => l.destroy());
+    this.settlementSprites.forEach((s) => s.destroy());
     this.hexGraphics.clear();
     this.cityLabels.clear();
+    this.settlementSprites.clear();
     
     // Draw terrain debug overlay if enabled
     if (this.debugTerrain) {
@@ -2062,21 +2497,35 @@ export class HexGridScene extends Scene {
     
     tiles.forEach((t) => {
       this.createHex(t);
-      // Draw city label if it's a city
-      if (t.type === 'city') {
+      // Draw settlement sprite if it's a city
+      if (t.type === 'city' && this.hexSize !== null) {
         const { x, y } = this.axialToPixel(t.coord.q, t.coord.r);
         const key = `city-${t.coord.q},${t.coord.r}`;
-        const label = this.add.text(x, y + this.hexSize * 0.35, 'City', {
-          fontSize: '10px',
-          color: '#ffffff',
-          fontFamily: 'Arial',
-          fontStyle: 'bold',
-          backgroundColor: '#2c3e50',
-          padding: { x: 4, y: 2 },
-        });
-        label.setOrigin(0.5, 0);
-        label.setDepth(5);
-        this.cityLabels.set(key, label);
+        
+        // Draw settlement sprite if owner exists
+        if (t.owner) {
+          const isInGreenland = t.region === 'greenland';
+          const textureKey = getSettlementTextureKey({
+            faction: t.owner,
+            isInGreenland,
+          });
+          
+          if (this.textures.exists(textureKey)) {
+            const settlementSprite = this.add.sprite(x, y, textureKey);
+            settlementSprite.setOrigin(0.5, 0.5);
+            settlementSprite.setDepth(4); // Above hex tiles and ownership highlights (depth 3)
+            
+            const hexHeight = 2 * this.hexSize;
+            const targetHeight = 1.2 * hexHeight; // Increased from 0.8 to 1.2 for much bigger settlements
+            const spriteHeight = settlementSprite.height || 40;
+            const scale = targetHeight / spriteHeight;
+            settlementSprite.setScale(scale);
+            
+            this.settlementSprites.set(key, settlementSprite);
+          }
+        }
+        
+        // City label removed - settlement sprites are clear enough
       }
     });
     
@@ -2084,5 +2533,140 @@ export class HexGridScene extends Scene {
     if (this.selectedHex && this.reachableHexes.length > 0) {
       this.highlightHex(this.selectedHex, this.selectedUnit, this.reachableHexes);
     }
+  }
+
+  /**
+   * Public API for camera control - focus on a side at game start
+   */
+  public focusOnSide(faction: Faction, animate: boolean = true): void {
+    if (!this.cameraDirector) return;
+    const side: Side = faction === 'usa' ? 'US' : 'DK';
+    this.cameraDirector.focusOnSide(side, { animate });
+  }
+
+  /**
+   * Public API for camera control - play turn swap animation
+   */
+  public playTurnSwap(faction: Faction): void {
+    if (!this.cameraDirector) return;
+    const side: Side = faction === 'usa' ? 'US' : 'DK';
+    this.cameraDirector.playTurnSwap(side);
+  }
+
+  /**
+   * Public API for camera control - focus on event (battle, settlement, war)
+   */
+  public playEventFocus(kind: 'battle' | 'settlement' | 'war', coord: HexCoord, returnToFaction?: Faction): void {
+    if (!this.cameraDirector) return;
+    const worldPoint = this.cameraDirector.hexToWorldPoint(coord);
+    const returnToSide: Side | undefined = returnToFaction ? (returnToFaction === 'usa' ? 'US' : 'DK') : undefined;
+    this.cameraDirector.playEventFocus(kind, worldPoint.x, worldPoint.y, { returnToSide });
+  }
+
+  /**
+   * Pan to faction's units (centroid) - pan only, no zoom
+   */
+  public async panToFactionUnits(faction: Faction, duration: number = PAN_DURATION_TURN): Promise<void> {
+    if (!this.cameraDirector) return;
+    const side: Side = faction === 'usa' ? 'US' : 'DK';
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('debugCam') === '1') {
+      console.log('[HexGridScene] panToFactionUnits', { faction, side, duration });
+    }
+    await this.cameraDirector.focusOnSideAsync(side, { duration });
+  }
+
+  /**
+   * Pan to a hex coordinate - pan only, no zoom
+   */
+  public async panToCoord(coord: HexCoord, duration: number = PAN_DURATION_UNIT): Promise<void> {
+    if (!this.cameraDirector) return;
+    const worldPoint = this.cameraDirector.hexToWorldPoint(coord);
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('debugCam') === '1') {
+      console.log('[HexGridScene] panToCoord', { coord, worldPoint, duration });
+    }
+    await this.cameraDirector.focusOnWorldPointAsync(worldPoint.x, worldPoint.y, { duration });
+  }
+
+  /**
+   * Legacy API: Focus on faction's units (deprecated - use panToFactionUnits)
+   */
+  public async focusOnFactionUnits(faction: Faction, duration: number = 700, _zoom?: number): Promise<void> {
+    await this.panToFactionUnits(faction, duration);
+  }
+
+  /**
+   * Legacy API: Focus on a hex coordinate (deprecated - use panToCoord)
+   */
+  public async focusOnCoord(coord: HexCoord, duration: number = 650, _zoom?: number): Promise<void> {
+    await this.panToCoord(coord, duration);
+  }
+
+  /**
+   * Pan turn swap - pan to next faction's units (pan only, no zoom)
+   */
+  public async panTurnSwap(faction: Faction): Promise<void> {
+    if (!this.cameraDirector) return;
+    const side: Side = faction === 'usa' ? 'US' : 'DK';
+    await this.cameraDirector.playTurnSwapAsync(side);
+  }
+
+  /**
+   * Legacy API: Play turn swap animation (deprecated - use panTurnSwap)
+   */
+  public async playTurnSwapAsync(faction: Faction): Promise<void> {
+    await this.panTurnSwap(faction);
+  }
+
+  /**
+   * Utility: Sleep helper
+   */
+  public sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Get CameraDirector instance (for advanced control if needed)
+   */
+  public getCameraDirector(): CameraDirector | null {
+    return this.cameraDirector;
+  }
+
+  /**
+   * Update camera world bounds based on map extents
+   */
+  private updateCameraBounds(): void {
+    if (!this.cameraDirector || this.tiles.length === 0 || this.hexSize === null) {
+      return;
+    }
+
+    // Compute world bounds from all tiles
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (const tile of this.tiles) {
+      const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
+      const hexRadius = this.hexSize;
+      
+      minX = Math.min(minX, x - hexRadius);
+      maxX = Math.max(maxX, x + hexRadius);
+      minY = Math.min(minY, y - hexRadius);
+      maxY = Math.max(maxY, y + hexRadius);
+    }
+
+    const boundsWidth = maxX - minX;
+    const boundsHeight = maxY - minY;
+
+    // Set bounds with padding
+    const padding = this.hexSize * 2;
+    this.cameraDirector.setWorldBounds({
+      x: minX - padding,
+      y: minY - padding,
+      width: boundsWidth + 2 * padding,
+      height: boundsHeight + 2 * padding,
+    });
   }
 }

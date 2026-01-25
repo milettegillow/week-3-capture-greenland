@@ -90,6 +90,14 @@ function App() {
       scene.highlightHex(selectedHex, null, []);
     }
 
+    // Sync ownership highlights for all US settlements in Greenland
+    const allSettlements = gameState.getSettlements();
+    scene.syncOwnershipHighlights(allSettlements);
+
+    // Sync territory highlights (US in blue, Denmark in red, Greenland in red)
+    const allTiles = gameState.getTiles();
+    scene.syncTerritoryHighlights(allTiles, (coord: { q: number; r: number }) => gameState.getTileOwner(coord));
+
     // Check win condition
     const winCondition = gameState.checkWinCondition();
     if (winCondition && winCondition.winner) {
@@ -205,7 +213,26 @@ function App() {
       setTimeout(setupUnitClickHandler, 100);
 
       // Initial display update
-      setTimeout(updateDisplay, 100);
+      setTimeout(() => {
+        updateDisplay();
+        
+        // TODO: Re-add initial camera pan after manual camera controls are solid
+        
+        // Check if it's the AI's turn at game start (e.g., playing as Denmark on turn 1)
+        const gameState = gameStateRef.current;
+        if (!gameState.isPlayerTurn()) {
+          // TODO: Re-add cinematic AI camera after manual camera controls are solid
+          // For now, run AI turn without cinematic camera
+          setTimeout(() => {
+            gameState.executeAITurn().then(() => {
+              updateDisplay();
+              gameState.endTurn();
+              setTurn(gameState.getCurrentTurn());
+              updateDisplay();
+            });
+          }, 500); // Small delay for visual feedback
+        }
+      }, 100);
     };
     
     // Start setup after a brief delay to ensure DOM is ready
@@ -221,6 +248,8 @@ function App() {
     };
   }, [gameStarted]);
 
+  // TODO: Re-add cinematic AI camera after manual camera controls are solid
+
   const handleEndTurn = () => {
     if (gameOver) return;
 
@@ -234,17 +263,16 @@ function App() {
     // Update display
     updateDisplay();
     
+    // TODO: Re-add cinematic AI camera after manual camera controls are solid
     // Execute AI turn if it's now the AI's turn
     if (!gameState.isPlayerTurn()) {
-      setTimeout(() => {
-        gameState.executeAITurn();
+      // Run AI turn without cinematic camera
+      gameState.executeAITurn().then(() => {
         updateDisplay();
-        
-        // End AI turn and advance
         gameState.endTurn();
         setTurn(gameState.getCurrentTurn());
         updateDisplay();
-      }, 500); // Small delay for visual feedback
+      });
     }
   };
 
@@ -378,13 +406,23 @@ function App() {
               const selectedUnit = gameState.getSelectedUnit();
               console.log('[App] onSettle: selectedUnitId:', selectedUnit?.id, 'type:', selectedUnit?.type);
               
+              // Get settlement location before settling (unit will be removed)
+              const settlementCoord = selectedUnit ? { ...selectedUnit.coord } : null;
+              
               // Use the robust API that doesn't require passing coordinates
               const success = gameState.settleSelectedUnit();
               console.log('[App] onSettle: settleSelectedUnit result:', success);
               
-              if (success) {
+              if (success && settlementCoord) {
                 console.log('[App] onSettle: settlement succeeded, updating display');
-                updateDisplay();
+                updateDisplay(); // This will sync ownership highlights automatically via syncOwnershipHighlights
+                
+                // Focus camera on new settlement
+                const scene = gameRef.current?.scene.getScene('HexGridScene') as HexGridScene;
+                if (scene) {
+                  const currentFaction = gameState.getCurrentPlayer();
+                  scene.playEventFocus('settlement', settlementCoord, currentFaction);
+                }
               } else {
                 console.log('[App] onSettle: settlement failed');
               }

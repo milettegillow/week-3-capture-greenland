@@ -26683,10 +26683,9 @@
     {
       "q": 17,
       "r": 6,
-      "terrain": "denmarkHome",
+      "terrain": "land",
       "color": "#654120",
-      "region": "denmark",
-      "country": "denmark"
+      "region": "europe"
     },
     {
       "q": 17,
@@ -27152,8 +27151,10 @@
     {
       "q": 18,
       "r": 5,
-      "terrain": "ocean",
-      "color": "#b0d0b6"
+      "terrain": "denmarkHome",
+      "color": "#b0d0b6",
+      "country": "denmark",
+      "region": "denmark"
     },
     {
       "q": 18,

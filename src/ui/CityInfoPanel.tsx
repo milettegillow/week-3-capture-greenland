@@ -46,7 +46,7 @@ export const CityInfoPanel: React.FC<CityInfoPanelProps> = ({ selectedCity, game
       
       {cooldown > 0 ? (
         <div style={{ fontSize: '12px', marginBottom: '15px', color: '#f39c12' }}>
-          Production Cooldown: {cooldown} turn{cooldown !== 1 ? 's' : ''}
+          Ready to produce in {cooldown} turn{cooldown !== 1 ? 's' : ''}
         </div>
       ) : (
         <div style={{ fontSize: '12px', marginBottom: '15px', color: '#27ae60' }}>
