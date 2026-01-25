@@ -88,6 +88,64 @@ export const UNIT_VISUAL_CONFIG: Record<string, UnitVisualConfig> = {
     outlineScale: 1.1,
     outlineAlpha: 0.35,
   },
+  // Greenland defenders
+  'gl-defender-left': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  'gl-defender-right': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  'gl-defender-up': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  // Local defenders (world regions)
+  'ca-army': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  'eu-army': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  'mx-army': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
+  'na-army': {
+    originX: 0.5,
+    originY: 0.88,
+    hitAreaWidth: 0.75,
+    hitAreaHeight: 0.4,
+    outlineScale: 1.08,
+    outlineAlpha: 0.4,
+  },
 };
 
 /**

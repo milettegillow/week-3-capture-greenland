@@ -4,8 +4,8 @@ export interface HexCoord {
 }
 
 export type TileType = 'ocean' | 'land' | 'denmarkHome' | 'usaHome' | 'flightPath' | 'city';
-export type Faction = 'denmark' | 'usa';
-export type UnitType = 'army' | 'settler';
+export type Faction = 'denmark' | 'usa' | 'greenland' | 'locals-ca' | 'locals-eu' | 'locals-mx' | 'locals-na';
+export type UnitType = 'army' | 'settler' | 'greenland_defender' | 'local_defender';
 
 export interface Tile {
   coord: HexCoord;
@@ -14,6 +14,7 @@ export interface Tile {
   productionCooldown?: number; // For cities: cooldown until next production (0 = ready)
   color?: string; // Optional: hex color string (e.g. "#RRGGBB") for sampled pixel color
   region?: string; // Optional: geographic region tag (never set for ocean tiles)
+  isPlayable?: boolean; // If false, tile is not part of the playable map (border tiles, etc.). Defaults to true.
 }
 
 export interface Unit {
@@ -41,10 +42,18 @@ export interface Settlement {
   ownedHexes: Set<string>; // Set of "q,r" keys for owned hexes
   growthTurn: number; // Last turn this settlement grew (for 6-turn growth cycle)
   productionCooldown?: number;
+  health: number; // Settlement health/strength (Civ6-like)
+  maxHealth: number; // Maximum health
+  garrisonUnitId?: string; // ID of garrisoned army unit
 }
+
+export type GameStateProgressCallback = (message: string) => void;
+export type GameStateReadyCallback = () => void;
+export type GameStateErrorCallback = (error: Error) => void;
 
 export class GameState {
   private turn: number = 1;
+  private currentFactionTurn: Faction | null = null; // Current faction whose turn it is (player or AI)
   private selectedHex: HexCoord | null = null;
   private selectedUnit: Unit | null = null;
   private settings: GameSettings | null = null;
@@ -55,19 +64,54 @@ export class GameState {
   private rngSeed: number = 0; // For deterministic growth
   private mapOverlay: { src: string; scale: number; offsetX: number; offsetY: number; opacity: number } | null = null;
   private mapLayout: { hexOrientation: 'pointy' | 'flat'; hexSize: number } | null = null;
+  private onProgress: GameStateProgressCallback | null = null;
+  private onReady: GameStateReadyCallback | null = null;
+  private onError: GameStateErrorCallback | null = null;
+  
+  public setProgressCallbacks(callbacks: {
+    onProgress?: GameStateProgressCallback;
+    onReady?: GameStateReadyCallback;
+    onError?: GameStateErrorCallback;
+  }): void {
+    this.onProgress = callbacks.onProgress || null;
+    this.onReady = callbacks.onReady || null;
+    this.onError = callbacks.onError || null;
+  }
   async initialize(settings: GameSettings): Promise<void> {
+    const { logBoot } = await import('../utils/bootLogger');
+    logBoot('Game boot');
+    this.onProgress?.('Loading map data');
+    
     this.settings = settings;
-    this.turn = 1; // US always starts (odd turns)
+    this.turn = 1;
+    // Player always starts - set currentFactionTurn to player's faction
+    this.currentFactionTurn = settings.faction;
     this.selectedHex = null;
     this.selectedUnit = null;
     this.tiles.clear();
     this.units = [];
     const unitsBeforeMap = this.units.length;
+    
+    try {
     await this.generateMap();
+      
+      // Critical check: ensure we have tiles after map load
+      if (this.tiles.size === 0) {
+        const error = new Error('Map loaded but produced 0 tiles (likely off-map filter removed everything).');
+        logBoot('ERROR: ' + error.message);
+        this.onError?.(error);
+        throw error;
+      }
+      
+      logBoot(`Tiles created: ${this.tiles.size}`);
+      this.onProgress?.('Building tiles');
+      
     // Only place initial units if they weren't loaded from JSON
     if (this.units.length === unitsBeforeMap) {
       this.placeInitialUnits();
     }
+      
+      logBoot(`Units spawned: ${this.units.length}`);
     
     // Log final counts after initialization
     const usaHomeTiles = this.getTiles().filter(t => t.type === 'usaHome');
@@ -75,11 +119,23 @@ export class GameState {
     const usaUnits = this.units.filter(u => u.faction === 'usa');
     const denmarkUnits = this.units.filter(u => u.faction === 'denmark');
     console.log('[GameState] Initialization complete:', {
+        tiles: this.tiles.size,
+        units: this.units.length,
+        mapOverlay: this.mapOverlay ? 'present' : 'missing',
       usaHomeTiles: usaHomeTiles.length,
       denmarkHomeTiles: denmarkHomeTiles.length,
       usaUnits: usaUnits.length,
       denmarkUnits: denmarkUnits.length,
     });
+      
+      this.onProgress?.('Map data loaded');
+      this.onReady?.();
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      logBoot('ERROR: ' + err.message);
+      this.onError?.(err);
+      throw err;
+    }
   }
 
   getSettings(): GameSettings | null {
@@ -91,8 +147,24 @@ export class GameState {
   }
 
   getCurrentPlayer(): Faction {
-    // US always goes on odd turns, Denmark on even turns
+    // Return the current faction whose turn it is
+    // If not set, fallback to old logic for backward compatibility
+    if (this.currentFactionTurn) {
+      return this.currentFactionTurn;
+    }
+    // Fallback: US always goes on odd turns, Denmark on even turns (legacy)
     return this.turn % 2 === 1 ? 'usa' : 'denmark';
+  }
+  
+  /**
+   * Get the AI faction (the faction that is NOT the player)
+   */
+  getAIFaction(): Faction {
+    if (!this.settings) {
+      // Fallback: if no settings, assume player is USA
+      return 'denmark';
+    }
+    return this.settings.faction === 'usa' ? 'denmark' : 'usa';
   }
 
   isPlayerTurn(): boolean {
@@ -129,12 +201,19 @@ export class GameState {
   }
 
   selectHex(hex: HexCoord | null): void {
-    console.log('[GameState] selectHex:', hex, 'currentSelectedUnit:', this.selectedUnit?.id);
     if (!hex) {
       this.selectedHex = null;
       this.selectedUnit = null;
       return;
     }
+
+    console.log('[GameState] selectHex: CALLED', {
+      hex: { q: hex.q, r: hex.r },
+      currentSelectedUnit: this.selectedUnit?.id,
+      selectedUnitFaction: this.selectedUnit?.faction,
+      isPlayerTurn: this.isPlayerTurn(),
+      currentPlayer: this.getCurrentPlayer()
+    });
 
     const currentPlayer = this.getCurrentPlayer();
     
@@ -171,16 +250,22 @@ export class GameState {
         to: hex,
         dist,
         freeMove,
+        unitFaction: this.selectedUnit.faction,
+        currentPlayer,
+        unitMovementPoints: this.selectedUnit.movementPoints
       });
       
       // Check if it's the current player's unit
       if (this.selectedUnit.faction !== currentPlayer) {
-        console.log('[GameState] selectHex: move result FAIL - not current player\'s unit');
+        console.log('[GameState] selectHex: move result FAIL - not current player\'s unit', {
+          unitFaction: this.selectedUnit.faction,
+          currentPlayer
+        });
         // Keep unit selected (don't auto-deselect on failed move)
         return;
       }
       
-      // Simple distance check: allow move if distance === 1, or if freeMove is enabled
+      // Check if target is reachable (this handles ocean movement up to 3 hexes)
       // This is just for early rejection, moveUnit will do the real validation
       let shouldAttemptMove = false;
       if (freeMove) {
@@ -188,16 +273,26 @@ export class GameState {
         shouldAttemptMove = true;
         console.log('[GameState] selectHex: freeMove enabled, allowing move to any tile');
       } else {
-        // Normal mode: only allow adjacent moves (distance === 1)
-        shouldAttemptMove = dist === 1;
+        // Normal mode: check if target is in reachable hexes (handles ocean 3-hex movement)
+        const reachable = this.getReachableHexes(this.selectedUnit);
+        shouldAttemptMove = reachable.some(
+          (h) => h.q === hex.q && h.r === hex.r
+        );
         if (!shouldAttemptMove) {
-          console.log('[GameState] selectHex: move result FAIL - distance is', dist, '(must be 1 for adjacent move)');
+          const debugMove = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugMove');
+          if (debugMove) {
+            const reachable = this.getReachableHexes(this.selectedUnit);
+            console.log(`[GameState] selectHex: move FAIL - target (${hex.q},${hex.r}) not in reachable hexes. Reachable count: ${reachable.length}, target in list: ${reachable.some(h => h.q === hex.q && h.r === hex.r)}`);
+          } else {
+            console.log('[GameState] selectHex: move result FAIL - target not in reachable hexes');
+          }
           // Keep unit selected (don't auto-deselect on failed move)
           return;
         }
       }
       
       if (shouldAttemptMove) {
+        console.log('[GameState] selectHex: calling moveUnit');
         // Call moveUnit with ignoreReachability flag if freeMove is enabled
         const moved = this.moveUnit(this.selectedUnit, hex, { ignoreReachability: freeMove });
         
@@ -209,6 +304,8 @@ export class GameState {
           // Move failed - log reason already logged by moveUnit, keep unit selected
           console.log('[GameState] selectHex: move result FAIL - see moveUnit logs for reason');
         }
+      } else {
+        console.log('[GameState] selectHex: shouldAttemptMove is false, not calling moveUnit');
       }
     } else {
       // No unit selected - check if clicking on a city
@@ -240,9 +337,11 @@ export class GameState {
   }
 
   getTiles(): Tile[] {
-    // Return tiles with ownership computed from settlements
+    // Return playable tiles with ownership computed from settlements
     const tiles = Array.from(this.tiles.values());
-    return tiles.map(tile => {
+    return tiles
+      .filter(tile => tile.isPlayable !== false) // Filter out non-playable tiles
+      .map(tile => {
       const owner = this.getTileOwner(tile.coord);
       return { ...tile, owner }; // Create a new tile object with computed owner
     });
@@ -250,7 +349,12 @@ export class GameState {
 
   getTile(coord: HexCoord): Tile | null {
     const key = `${coord.q},${coord.r}`;
-    return this.tiles.get(key) || null;
+    const tile = this.tiles.get(key);
+    // Return null for non-playable tiles (including r <= -22) so units can't travel there
+    if (!tile || tile.isPlayable === false) {
+      return null;
+    }
+    return tile;
   }
 
   // Get tile owner from settlements (territory-based ownership)
@@ -341,17 +445,33 @@ export class GameState {
     }
   }
 
-  // Get reachable hexes for a unit (adjacent only, 1 movement point)
+  // Get reachable hexes for a unit
+  // On ocean: can move up to 3 hexes per movement point (only through ocean)
+  // On land: can move 1 hex per movement point
   getReachableHexes(unit: Unit): HexCoord[] {
+    const debugMove = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugMove');
     const reachable: HexCoord[] = [];
     
-    // Only check adjacent neighbors (1 movement point)
-    if (unit.movementPoints < 1) {
-      return reachable;
-    }
-
     const currentTile = this.getTile(unit.coord);
-    const currentFlightPath = currentTile ? this.getFlightPathType(unit.coord) : null;
+    if (!currentTile) return reachable;
+    
+    const currentFlightPath = this.getFlightPathType(unit.coord);
+    const isOnOcean = currentTile.type === 'ocean';
+    
+    // Check movement points based on tile type:
+    // - Ocean: need at least 1/3 movement point (can move 1 ocean hex)
+    // - Land: need at least 1 movement point (can move 1 land hex)
+    const MIN_OCEAN_MOVEMENT = 1 / 3;
+    const MIN_LAND_MOVEMENT = 1;
+    if (isOnOcean) {
+      if (unit.movementPoints < MIN_OCEAN_MOVEMENT) {
+      return reachable;
+      }
+    } else {
+      if (unit.movementPoints < MIN_LAND_MOVEMENT) {
+        return reachable;
+      }
+    }
 
     // If unit is on a flight path, add all tiles on that flight path as reachable
     if (currentFlightPath) {
@@ -359,6 +479,10 @@ export class GameState {
       for (const pathTile of flightPathTiles) {
         // Skip current position
         if (pathTile.q === unit.coord.q && pathTile.r === unit.coord.r) continue;
+        
+        // BUG FIX: Ensure tile exists in tile map before adding to reachable
+        const pathTileObj = this.getTile(pathTile);
+        if (!pathTileObj) continue;
         
         // Check for friendly units
         const unitsHere = this.getUnitsAt(pathTile);
@@ -369,15 +493,108 @@ export class GameState {
       }
     }
 
-    // Always check adjacent neighbors
+    // If on ocean, use BFS to find all ocean tiles within 3 hexes, plus adjacent land endpoints
+    if (isOnOcean) {
+      // Use epsilon to handle floating point precision when computing maxSteps
+      const EPSILON = 1e-6;
+      const maxSteps = Math.floor(unit.movementPoints * 3 + EPSILON); // 3 steps per movement point
+      if (maxSteps <= 0) {
+        if (debugMove) {
+          console.log(`[GameState] getReachableHexes (ocean): unit=${unit.id}, movementPoints=${unit.movementPoints}, maxSteps=${maxSteps} (no movement available)`);
+        }
+        return reachable;
+      }
+      const maxDistance = maxSteps;
+      const visited = new Set<string>();
+      const reachableLand = new Set<string>(); // Track land endpoints separately to avoid duplicates
+      const queue: Array<{ coord: HexCoord; distance: number }> = [{ coord: unit.coord, distance: 0 }];
+      // BFS invariant: mark nodes as visited ONLY when processing them from the queue, not when enqueueing.
+      // This ensures we process each node exactly once and can explore all neighbors.
+
+      while (queue.length > 0) {
+        const { coord, distance } = queue.shift()!;
+        const coordKey = `${coord.q},${coord.r}`;
+        
+        // Skip if already processed (prevents processing same node twice if it appears in queue multiple times)
+        if (visited.has(coordKey)) continue;
+        
+        // Skip if we've exceeded max distance
+        if (distance > maxDistance) continue;
+        
+        // Mark as visited when processing (BFS invariant: visit exactly once)
+        visited.add(coordKey);
+        
+        // BUG FIX: Add ocean tile to reachable if not the starting position (distance > 0) AND tile exists
+        if (distance > 0) {
+          const coordTile = this.getTile(coord);
+          if (coordTile) {
+            reachable.push(coord);
+          } else {
+            // Tile doesn't exist - skip this coord (shouldn't happen if BFS is correct, but safety check)
+            if (debugMove) {
+              console.warn(`[GameState] getReachableHexes: coord (${coord.q},${coord.r}) in queue but tile doesn't exist`);
+            }
+            continue;
+          }
+        }
+
+        // Only explore neighbors if we haven't reached max distance yet
+        if (distance < maxDistance) {
+          for (const neighbor of this.getNeighbors(coord)) {
+            const neighborKey = `${neighbor.q},${neighbor.r}`;
+            // Skip if already visited (prevents cycles and duplicate queue entries)
+            if (visited.has(neighborKey)) continue;
+
+            const neighborTile = this.getTile(neighbor);
+            if (!neighborTile) continue;
+
+            // If neighbor is ocean: enqueue for traversal
+            if (neighborTile.type === 'ocean') {
+              // Cannot move onto ocean tile with friendly unit
+              const unitsHere = this.getUnitsAt(neighbor);
+              const friendlyUnit = unitsHere.find((u) => u.faction === unit.faction);
+              if (friendlyUnit) continue;
+
+              // Enqueue ocean neighbor for processing (will be marked visited when dequeued)
+              queue.push({ coord: neighbor, distance: distance + 1 });
+            } 
+            // If neighbor is land: add as endpoint (don't traverse through it)
+            else if (neighborTile.type === 'land' || neighborTile.type === 'city' || neighborTile.type === 'usaHome' || neighborTile.type === 'denmarkHome') {
+              // Check if we can end on this land tile (within range and not friendly-occupied)
+              if (distance + 1 <= maxDistance && !reachableLand.has(neighborKey)) {
+                // Cannot end on tile with friendly unit
+                const unitsHere = this.getUnitsAt(neighbor);
+                const friendlyUnit = unitsHere.find((u) => u.faction === unit.faction);
+                if (!friendlyUnit) {
+                  reachableLand.add(neighborKey);
+                  reachable.push(neighbor);
+                }
+              }
+            }
+            // Other tile types (flightPath, etc.) are not reachable from ocean
+          }
+        }
+      }
+      
+      if (debugMove) {
+        const oceanCount = reachable.filter(h => {
+          const tile = this.getTile(h);
+          return tile && tile.type === 'ocean';
+        }).length;
+        const landCount = reachable.length - oceanCount;
+        const sampleReachable = reachable.slice(0, 5).map(h => {
+          const tile = this.getTile(h);
+          const type = tile ? tile.type : 'unknown';
+          return `(${h.q},${h.r}:${type})`;
+        }).join(', ');
+        console.log(`[GameState] getReachableHexes (ocean): unit=${unit.id}, type=${unit.type}, movementPoints=${unit.movementPoints}, maxSteps=${maxSteps}, reachableCount=${reachable.length} (ocean:${oceanCount}, land:${landCount}), sample=[${sampleReachable}${reachable.length > 5 ? '...' : ''}]`);
+      }
+    } else {
+      // On land: only check adjacent neighbors (1 hex per movement point)
     for (const neighbor of this.getNeighbors(unit.coord)) {
       const tile = this.getTile(neighbor);
       if (!tile) continue;
 
-      // Ocean tiles are now allowed (units convert to ships/ironclads)
-      // No restriction on ocean movement
-
-      // Can move through flight paths, land, and home regions
       // Cannot move onto tile with friendly unit
       const unitsHere = this.getUnitsAt(neighbor);
       const friendlyUnit = unitsHere.find((u) => u.faction === unit.faction);
@@ -395,15 +612,203 @@ export class GameState {
       reachable.push(neighbor);
     }
 
-    return reachable;
+      if (debugMove) {
+        console.log(`[GameState] getReachableHexes (land): unit=${unit.id}, type=${unit.type}, movementPoints=${unit.movementPoints}, reachableCount=${reachable.length}`);
+      }
+    }
+
+    // BUG FIX: Final safety check - filter out any hexes that don't exist in tile map
+    // This is a defensive check in case any code path above missed validation
+    const validatedReachable = reachable.filter(hex => {
+      const tile = this.getTile(hex);
+      if (!tile) {
+        if (debugMove) {
+          console.warn(`[GameState] getReachableHexes: filtering out invalid hex (${hex.q},${hex.r}) - no tile exists`);
+        }
+        return false;
+      }
+      return true;
+    });
+
+    return validatedReachable;
+  }
+
+  /**
+   * Compute the shortest path distance (in steps) from unit's current position to target.
+   * Returns null if target is not reachable.
+   * For ocean units: distance is number of ocean steps (including final step to land if landing).
+   * For land units: returns 1 if adjacent, null otherwise.
+   */
+  private getMoveDistanceSteps(unit: Unit, target: HexCoord): number | null {
+    const currentTile = this.getTile(unit.coord);
+    if (!currentTile) return null;
+
+    const targetTile = this.getTile(target);
+    if (!targetTile) return null;
+
+    const isOnOcean = currentTile.type === 'ocean';
+
+    if (isOnOcean) {
+      // BFS from unit position to target, traversing through ocean only
+      const visited = new Set<string>();
+      const queue: Array<{ coord: HexCoord; distance: number }> = [{ coord: unit.coord, distance: 0 }];
+      const startKey = `${unit.coord.q},${unit.coord.r}`;
+      visited.add(startKey);
+
+      // Early return if target is the starting position
+      if (unit.coord.q === target.q && unit.coord.r === target.r) {
+        return 0;
+      }
+
+      while (queue.length > 0) {
+        const { coord, distance } = queue.shift()!;
+
+        // Check if we reached the target
+        if (coord.q === target.q && coord.r === target.r) {
+          return distance;
+        }
+
+        // Explore neighbors
+        for (const neighbor of this.getNeighbors(coord)) {
+          const neighborKey = `${neighbor.q},${neighbor.r}`;
+          if (visited.has(neighborKey)) continue;
+
+          const neighborTile = this.getTile(neighbor);
+          if (!neighborTile) continue;
+
+          // If target is land and neighbor is the target, allow it (endpoint)
+          if (neighbor.q === target.q && neighbor.r === target.r) {
+            const isLandTarget = targetTile.type === 'land' || targetTile.type === 'city' || 
+                                 targetTile.type === 'usaHome' || targetTile.type === 'denmarkHome';
+            if (isLandTarget) {
+              // Check for friendly unit
+              const unitsHere = this.getUnitsAt(neighbor);
+              const friendlyUnit = unitsHere.find((u) => u.faction === unit.faction);
+              if (!friendlyUnit) {
+                return distance + 1; // Landing on land costs 1 step
+              }
+            }
+          }
+
+          // Can only traverse through ocean tiles
+          if (neighborTile.type !== 'ocean') continue;
+
+          // Cannot move onto ocean tile with friendly unit
+          const unitsHere = this.getUnitsAt(neighbor);
+          const friendlyUnit = unitsHere.find((u) => u.faction === unit.faction);
+          if (friendlyUnit) continue;
+
+          visited.add(neighborKey);
+          queue.push({ coord: neighbor, distance: distance + 1 });
+        }
+      }
+
+      return null; // Target not reachable
+    } else {
+      // Land unit: only adjacent moves allowed
+      const neighbors = this.getNeighbors(unit.coord);
+      const isAdjacent = neighbors.some(n => n.q === target.q && n.r === target.r);
+      if (isAdjacent) {
+        return 1;
+      }
+      return null;
+    }
   }
 
   private moveUnit(unit: Unit, target: HexCoord, opts?: { ignoreReachability?: boolean }): boolean {
+    const debugMove = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugMove');
     const fromCoord = { ...unit.coord };
-    console.log('[GameState] moveUnit: unit', unit.id, 'from', fromCoord, 'to', target, 'movementPoints:', unit.movementPoints, 'ignoreReachability:', opts?.ignoreReachability);
+    const movementPointsBefore = unit.movementPoints;
     
-    if (unit.movementPoints < 1) {
-      console.log('[GameState] moveUnit: FAIL - unit has no movement points');
+    console.log('[GameState] moveUnit: START', {
+      unitId: unit.id,
+      from: fromCoord,
+      to: target,
+      movementPoints: unit.movementPoints,
+      ignoreReachability: opts?.ignoreReachability,
+      unitType: unit.type,
+      unitFaction: unit.faction
+    });
+    
+    // Calculate movement cost FIRST (before any checks)
+    const currentTile = this.getTile(unit.coord);
+    const targetTile = this.getTile(target);
+    if (!targetTile) {
+      if (debugMove) {
+        console.log(`[GameState] moveUnit: FAIL - invalid target tile (missing or non-playable) at (${target.q},${target.r})`);
+      } else {
+        console.log('[GameState] moveUnit: FAIL - invalid target tile (missing)');
+      }
+      return false;
+    }
+    
+    // Calculate movement cost based on path distance and transition type
+    let movementCost: number;
+    let stepsUsed: number | null = null;
+    
+    // Detect transition types
+    const fromIsOcean = currentTile?.type === 'ocean';
+    const toIsOcean = targetTile.type === 'ocean';
+    
+    // Flight path moves cost 1 movement point total (not per tile)
+    const currentFlightPath = currentTile ? this.getFlightPathType(unit.coord) : null;
+    if (currentFlightPath && targetTile.type === 'flightPath') {
+      movementCost = 1; // Flight path always costs 1
+    } else if (!fromIsOcean && toIsOcean) {
+      // EMBARK: Land → Ocean transition
+      // Require adjacent move (stepsUsed must be 1)
+      stepsUsed = this.getMoveDistanceSteps(unit, target);
+      if (stepsUsed === null || stepsUsed !== 1) {
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: FAIL - embark requires adjacent move. unit=${unit.id}, from=${currentTile?.type || 'unknown'}->${targetTile.type}, stepsUsed=${stepsUsed}`);
+        } else {
+          console.log('[GameState] moveUnit: FAIL - embark requires adjacent move');
+        }
+        return false;
+      }
+      movementCost = 1; // Embark costs FULL 1 movement point (ends turn)
+      if (debugMove) {
+        console.log(`[GameState] moveUnit: EMBARK land->ocean cost=1 mpBefore=${movementPointsBefore.toFixed(3)} mpAfter=0`);
+      }
+    } else if (fromIsOcean) {
+      // Already on ocean: use BFS-based steps logic
+      stepsUsed = this.getMoveDistanceSteps(unit, target);
+      if (stepsUsed === null) {
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: FAIL - target not reachable. unit=${unit.id}, from=${currentTile.type}->${targetTile.type}, movementPoints=${movementPointsBefore}`);
+        } else {
+          console.log('[GameState] moveUnit: FAIL - target not reachable');
+        }
+        return false;
+      }
+      movementCost = stepsUsed / 3; // Ocean: 3 steps per movement point
+    } else {
+      // Land → Land movement: only adjacent moves allowed, cost = 1
+      stepsUsed = this.getMoveDistanceSteps(unit, target);
+      if (stepsUsed === null || stepsUsed !== 1) {
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: FAIL - target not adjacent. unit=${unit.id}, from=${currentTile?.type || 'unknown'}->${targetTile.type}, movementPoints=${movementPointsBefore}, stepsUsed=${stepsUsed}`);
+        } else {
+          console.log('[GameState] moveUnit: FAIL - target not adjacent');
+        }
+        return false;
+      }
+      movementCost = 1; // Land: 1 step per movement point
+    }
+    
+    // Debug logging for move attempt
+    if (debugMove) {
+      console.log(`[GameState] moveUnit: attempt - unit=${unit.id}, from=${currentTile?.type || 'unknown'}->${targetTile.type}, movementPoints=${movementPointsBefore}, stepsUsed=${stepsUsed}, cost=${movementCost}`);
+    }
+    
+    // Check if unit has enough movement points (use epsilon to avoid float precision issues)
+    const EPSILON = 1e-6;
+    if (unit.movementPoints < movementCost - EPSILON) {
+      if (debugMove) {
+        console.log(`[GameState] moveUnit: FAIL - insufficient movement points. Have: ${unit.movementPoints}, Need: ${movementCost}, Current tile: ${currentTile?.type || 'unknown'}, Target tile: ${targetTile.type}, stepsUsed: ${stepsUsed}`);
+      } else {
+        console.log('[GameState] moveUnit: FAIL - unit has insufficient movement points');
+      }
       return false;
     }
     
@@ -420,11 +825,6 @@ export class GameState {
       }
     }
 
-    const targetTile = this.getTile(target);
-    if (!targetTile) {
-      console.log('[GameState] moveUnit: FAIL - invalid target tile (missing)');
-      return false;
-    }
     // Ocean tiles are now allowed - units can move onto ocean and convert to ships/ironclads
     
     console.log('[GameState] moveUnit: executing move');
@@ -455,11 +855,32 @@ export class GameState {
 
       // If enemy defeated, unit can move to target
       if (enemy.health <= 0) {
-        unit.movementPoints = 0; // Used movement
+        // Movement cost already calculated above
+        unit.movementPoints = Math.max(0, unit.movementPoints - movementCost);
+        // Float safety clamp: round to 3 decimal places to avoid precision bugs
+        unit.movementPoints = Math.max(0, Math.round(unit.movementPoints * 1000) / 1000);
+        // Clamp to 0 if slightly negative due to float error
+        if (unit.movementPoints < 0) unit.movementPoints = 0;
+        
+        // EMBARK: If moving from land to ocean, force movementPoints to 0 (ends turn)
+        if (!fromIsOcean && toIsOcean) {
+          if (debugMove) {
+            console.log(`[GameState] moveUnit: EMBARK land->ocean: forcing movementPoints=0 (turn ends)`);
+          }
+          unit.movementPoints = 0;
+        }
+        
+        // DISEMBARK: If moving from ocean to land, force movementPoints to 0 (ends turn)
+        if (fromIsOcean && !toIsOcean) {
+          if (debugMove) {
+            console.log(`[GameState] moveUnit: DISEMBARK ocean->land: forcing movementPoints=0 (turn ends)`);
+          }
+          unit.movementPoints = 0;
+        }
+        
         unit.coord = target;
         
         // Check if there's a settlement here to capture
-        const targetTile = this.getTile(target);
         if (targetTile && targetTile.type === 'city') {
           this.captureSettlement(target, unit.faction);
         }
@@ -467,7 +888,11 @@ export class GameState {
         // Check if unit actually moved
         const moved = unit.coord.q !== fromCoord.q || unit.coord.r !== fromCoord.r;
         if (moved) {
+          if (debugMove) {
+            console.log(`[GameState] moveUnit: SUCCESS (combat) - unit=${unit.id}, tile=${currentTile?.type || 'unknown'}->${targetTile.type}, stepsUsed=${stepsUsed}, movementPoints=${movementPointsBefore}->${unit.movementPoints}, cost=${movementCost}`);
+          } else {
           console.log('[GameState] moveUnit: SUCCESS - unit moved after combat');
+          }
         }
         return moved;
       } else {
@@ -477,16 +902,52 @@ export class GameState {
       }
     } else if (enemyUnits.length === 0) {
       // Normal movement (no enemy or settler cannot attack)
-      // Flight path moves cost 1 movement point total (not per tile)
-      unit.movementPoints = 0; // Used movement
+      // Movement cost already calculated above
+      unit.movementPoints = Math.max(0, unit.movementPoints - movementCost);
+      // Float safety clamp: round to 3 decimal places to avoid precision bugs
+      unit.movementPoints = Math.max(0, Math.round(unit.movementPoints * 1000) / 1000);
+      // Clamp to 0 if slightly negative due to float error
+      if (unit.movementPoints < 0) unit.movementPoints = 0;
+      
+      // EMBARK: If moving from land to ocean, force movementPoints to 0 (ends turn)
+      if (!fromIsOcean && toIsOcean) {
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: EMBARK land->ocean: forcing movementPoints=0 (turn ends)`);
+        }
+        unit.movementPoints = 0;
+      }
+      
+      // DISEMBARK: If moving from ocean to land, force movementPoints to 0 (ends turn)
+      if (fromIsOcean && !toIsOcean) {
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: DISEMBARK ocean->land: forcing movementPoints=0 (turn ends)`);
+        }
+        unit.movementPoints = 0;
+      }
+      
       unit.coord = target;
       this.captureTile(target, unit.faction);
+      
+      // Check if unit moved onto a settlement - handle garrison
+      if (targetTile && targetTile.type === 'city' && unit.type === 'army') {
+        const settlement = this.getSettlement(target);
+        if (settlement && settlement.owner === unit.faction && !settlement.garrisonUnitId) {
+          // Auto-garrison: set garrisonUnitId (unit stays on map but is considered garrisoned)
+          settlement.garrisonUnitId = unit.id;
+          console.log('[GameState] moveUnit: unit', unit.id, 'garrisoned in settlement', settlement.id);
+        }
+      }
+      
       this.selectedUnit = unit;
       
       // Check if unit actually moved
       const moved = unit.coord.q !== fromCoord.q || unit.coord.r !== fromCoord.r;
       if (moved) {
-        console.log('[GameState] moveUnit: SUCCESS - unit moved normally');
+        if (debugMove) {
+          console.log(`[GameState] moveUnit: SUCCESS - unit=${unit.id}, tile=${currentTile?.type || 'unknown'}->${targetTile.type}, stepsUsed=${stepsUsed}, movementPoints=${movementPointsBefore}->${unit.movementPoints}, cost=${movementCost}`);
+        } else {
+          console.log('[GameState] moveUnit: SUCCESS - unit moved');
+        }
       }
       return moved;
     } else {
@@ -536,10 +997,21 @@ export class GameState {
       return false;
     }
 
-    // Cannot settle on ocean, home tiles, or existing cities
-    if (tile.type === 'ocean' || tile.type === 'denmarkHome' || tile.type === 'usaHome' || tile.type === 'city') {
-      console.log('[GameState] settleCity: invalid tile type for settling');
+    // Cannot settle on ocean or existing cities
+    if (tile.type === 'ocean' || tile.type === 'city') {
+      console.log('[GameState] settleCity: invalid tile type (ocean or city)');
       return false;
+    }
+
+    // Can settle on home tiles if the settler's faction matches
+    const isHomeTerritory = (tile.type === 'usaHome' && settler.faction === 'usa') ||
+                           (tile.type === 'denmarkHome' && settler.faction === 'denmark');
+    if (tile.type === 'denmarkHome' || tile.type === 'usaHome') {
+      if (!isHomeTerritory) {
+        console.log('[GameState] settleCity: cannot settle on enemy home territory');
+        return false;
+      }
+      // Allow settling on matching home territory
     }
 
     // Create city on settler's tile
@@ -570,6 +1042,8 @@ export class GameState {
       ownedHexes,
       growthTurn: this.turn,
       productionCooldown: 0,
+      health: 100, // Base health for settlements
+      maxHealth: 100,
     };
 
     this.settlements.set(settlementKey, settlement);
@@ -582,27 +1056,366 @@ export class GameState {
       this.selectedHex = null;
     }
 
+    // Spawn defenders if US settles
+    if (settler.faction === 'usa') {
+      const settlementTile = this.getTile(settler.coord);
+      if (settlementTile) {
+        if (settlementTile.region === 'greenland') {
+          // Greenland defenders (existing logic)
+          this.spawnGreenlandDefenders(settlement);
+        } else if (settlementTile.region) {
+          // Local defenders for other regions
+          this.spawnLocalDefendersForRegion(settlement, settler.faction, settlementTile.region);
+        }
+      }
+    }
+
     console.log('[GameState] settleCity: city created at', settler.coord, 'by', settler.faction, 'surrounding tiles converted');
+    return true;
+  }
+
+  /**
+   * Spawn 3 Greenland defenders near a US settlement in Greenland
+   */
+  private spawnGreenlandDefenders(settlement: Settlement): void {
+    console.log('[GameState] spawnGreenlandDefenders: spawning defenders near settlement', settlement.id);
+    
+    // Find spawn locations in rings around settlement (radius 1, then 2)
+    const spawnCoords: HexCoord[] = [];
+    
+    for (let radius = 1; radius <= 2 && spawnCoords.length < 3; radius++) {
+      const candidates = this.getHexesInRadius(settlement.coord, radius);
+      
+      for (const candidate of candidates) {
+        if (spawnCoords.length >= 3) break;
+        
+        // Skip the settlement tile itself
+        if (candidate.q === settlement.coord.q && candidate.r === settlement.coord.r) {
+          continue;
+        }
+        
+        const tile = this.getTile(candidate);
+        if (!tile) continue;
+        
+        // Must be passable land (not ocean)
+        if (tile.type === 'ocean') continue;
+        
+        // Must not be occupied by a unit
+        const unitsAtCoord = this.getUnitsAt(candidate);
+        if (unitsAtCoord.length > 0) continue;
+        
+        // Must not be occupied by a settlement
+        const existingSettlement = this.getSettlement(candidate);
+        if (existingSettlement) continue;
+        
+        spawnCoords.push(candidate);
+      }
+    }
+    
+    console.log('[GameState] spawnGreenlandDefenders: found', spawnCoords.length, 'spawn locations');
+    
+    // Spawn defenders
+    for (const spawnCoord of spawnCoords) {
+      const defenderId = `greenland-defender-${spawnCoord.q}-${spawnCoord.r}-${Date.now()}`;
+      const defender: Unit = {
+        id: defenderId,
+        type: 'greenland_defender',
+        coord: spawnCoord,
+        faction: 'greenland',
+        movementPoints: 2,
+        maxMovementPoints: 2,
+        health: 20,
+        maxHealth: 20,
+      };
+      
+      this.units.push(defender);
+      console.log('[GameState] spawnGreenlandDefenders: spawned defender', defenderId, 'at', spawnCoord);
+      
+      // Immediately attack the settlement
+      this.attackSettlement(defenderId, settlement.id);
+    }
+    
+    if (spawnCoords.length > 0) {
+      console.log('[GameState] Greenland defenders attack!');
+    }
+  }
+
+  /**
+   * Spawn local defenders for a region when US settles outside Greenland
+   */
+  private spawnLocalDefendersForRegion(settlement: Settlement, settlingFaction: Faction, regionId: string): void {
+    const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSpawns');
+    
+    if (debugSpawns) {
+      console.log(`[GameState] spawnLocalDefendersForRegion: region=${regionId}, settlement=${settlement.id}, faction=${settlingFaction}`);
+    }
+    
+    // Map region to defender type and faction
+    let defenderFaction: Faction;
+    
+    switch (regionId) {
+      case 'canada':
+        defenderFaction = 'locals-ca';
+        break;
+      case 'europe':
+        defenderFaction = 'locals-eu';
+        break;
+      case 'centralAmerica':
+        defenderFaction = 'locals-mx';
+        break;
+      case 'usa':
+        // Use na-army for USA region settlements (outside home territory)
+        defenderFaction = 'locals-na';
+        break;
+      case 'africa':
+        // Use na-army for africa as well (or skip if not needed)
+        defenderFaction = 'locals-na';
+        break;
+      default:
+        // Skip unknown regions
+        if (debugSpawns) {
+          console.log(`[GameState] spawnLocalDefendersForRegion: skipping unknown region ${regionId}`);
+        }
+        return;
+    }
+    
+    // Find spawn locations in rings around settlement (radius 1, then 2)
+    const spawnCoords: HexCoord[] = [];
+    
+    for (let radius = 1; radius <= 2 && spawnCoords.length < 3; radius++) {
+      const candidates = this.getHexesInRadius(settlement.coord, radius);
+      
+      for (const candidate of candidates) {
+        if (spawnCoords.length >= 3) break;
+        
+        // Skip the settlement tile itself
+        if (candidate.q === settlement.coord.q && candidate.r === settlement.coord.r) {
+          continue;
+        }
+        
+        const tile = this.getTile(candidate);
+        if (!tile) continue;
+        
+        // Must be playable land (not ocean, not off-map)
+        if (tile.type === 'ocean' || tile.isPlayable === false) continue;
+        
+        // Must not be occupied by a unit
+        const unitsAtCoord = this.getUnitsAt(candidate);
+        if (unitsAtCoord.length > 0) continue;
+        
+        // Must not be occupied by a settlement
+        const existingSettlement = this.getSettlement(candidate);
+        if (existingSettlement) continue;
+        
+        spawnCoords.push(candidate);
+      }
+    }
+    
+    if (debugSpawns) {
+      console.log(`[GameState] spawnLocalDefendersForRegion: found ${spawnCoords.length} spawn locations for region ${regionId}`);
+      spawnCoords.forEach((coord, i) => {
+        console.log(`  [${i + 1}] (${coord.q}, ${coord.r})`);
+      });
+    }
+    
+    // Spawn defenders
+    for (const spawnCoord of spawnCoords) {
+      const defenderId = `local-defender-${regionId}-${spawnCoord.q}-${spawnCoord.r}-${Date.now()}`;
+      const defender: Unit = {
+        id: defenderId,
+        type: 'local_defender',
+        coord: spawnCoord,
+        faction: defenderFaction,
+        movementPoints: 1,
+        maxMovementPoints: 1,
+        health: 18, // Slightly weaker than Greenland defenders
+        maxHealth: 18,
+      };
+      
+      this.units.push(defender);
+      
+      if (debugSpawns) {
+        console.log(`[GameState] spawnLocalDefendersForRegion: spawned ${regionId} defender ${defenderId} at (${spawnCoord.q}, ${spawnCoord.r})`);
+      }
+      
+      // Immediately attack the settlement
+      this.attackSettlement(defenderId, settlement.id);
+    }
+    
+    if (spawnCoords.length > 0) {
+      console.log(`[GameState] ${regionId} local defenders attack! (${spawnCoords.length} spawned)`);
+    }
+  }
+
+  /**
+   * Get all hexes within a radius (using hex distance)
+   */
+  private getHexesInRadius(center: HexCoord, radius: number): HexCoord[] {
+    const hexes: HexCoord[] = [];
+    for (let q = -radius; q <= radius; q++) {
+      const r1 = Math.max(-radius, -q - radius);
+      const r2 = Math.min(radius, -q + radius);
+      for (let r = r1; r <= r2; r++) {
+        const hex = { q: center.q + q, r: center.r + r };
+        // Hex distance formula: (|dq| + |dr| + |dq + dr|) / 2
+        const dq = hex.q - center.q;
+        const dr = hex.r - center.r;
+        const dist = (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
+        if (dist <= radius && dist > 0) { // Exclude center
+          hexes.push(hex);
+        }
+      }
+    }
+    return hexes;
+  }
+
+  /**
+   * Calculate settlement strength (Civ6-like)
+   */
+  getSettlementStrength(settlementId: string): number {
+    const settlement = Array.from(this.settlements.values()).find(s => s.id === settlementId);
+    if (!settlement) return 20; // Default base strength
+    
+    let strength = 20; // Base strength
+    
+    // Garrison bonus: +10 if garrisoned
+    if (settlement.garrisonUnitId) {
+      const garrisonUnit = this.units.find(u => u.id === settlement.garrisonUnitId);
+      if (garrisonUnit && garrisonUnit.type === 'army' && garrisonUnit.faction === settlement.owner) {
+        strength += 10;
+      }
+    } else {
+      // Check if an army is on the settlement tile (stacking allowed)
+      const unitsAtSettlement = this.getUnitsAt(settlement.coord);
+      const garrisonedArmy = unitsAtSettlement.find(
+        u => u.type === 'army' && u.faction === settlement.owner
+      );
+      if (garrisonedArmy) {
+        strength += 10;
+      }
+    }
+    
+    // Adjacent support: +2 per adjacent friendly army (cap at +6)
+    const neighbors = this.getNeighbors(settlement.coord);
+    let adjacentSupport = 0;
+    for (const neighbor of neighbors) {
+      const unitsAtNeighbor = this.getUnitsAt(neighbor);
+      const friendlyArmy = unitsAtNeighbor.find(
+        u => u.type === 'army' && u.faction === settlement.owner
+      );
+      if (friendlyArmy) {
+        adjacentSupport += 2;
+        if (adjacentSupport >= 6) {
+          adjacentSupport = 6;
+          break;
+        }
+      }
+    }
+    strength += adjacentSupport;
+    
+    return strength;
+  }
+
+  /**
+   * Apply melee attack to a settlement
+   */
+  attackSettlement(attackerUnitId: string, settlementId: string): boolean {
+    const attacker = this.units.find(u => u.id === attackerUnitId);
+    if (!attacker) {
+      console.log('[GameState] attackSettlement: attacker not found', attackerUnitId);
+      return false;
+    }
+    
+    const settlement = Array.from(this.settlements.values()).find(s => s.id === settlementId);
+    if (!settlement) {
+      console.log('[GameState] attackSettlement: settlement not found', settlementId);
+      return false;
+    }
+    
+    // Calculate damage
+    let attackerStrength = 10; // Default
+    if (attacker.type === 'greenland_defender') {
+      attackerStrength = 18; // Greenland defenders have 18 melee strength
+    } else if (attacker.type === 'local_defender') {
+      attackerStrength = 16; // Local defenders have 16 melee strength
+    }
+    const defenderStrength = this.getSettlementStrength(settlementId);
+    
+    // Civ-ish damage formula: higher defender reduces damage
+    const damage = Math.max(2, Math.min(10, Math.round(12 * attackerStrength / (attackerStrength + defenderStrength))));
+    const retaliation = Math.max(1, Math.min(8, Math.round(8 * defenderStrength / (attackerStrength + defenderStrength))));
+    
+    console.log('[GameState] attackSettlement: attacker', attackerUnitId, 'strength', attackerStrength, 'vs settlement', settlementId, 'strength', defenderStrength, 'damage', damage, 'retaliation', retaliation);
+    
+    // Apply damage
+    settlement.health -= damage;
+    attacker.health -= retaliation;
+    
+    console.log('[GameState] attackSettlement: settlement health', settlement.health, '/', settlement.maxHealth, 'attacker health', attacker.health, '/', attacker.maxHealth);
+    
+    // Check if settlement is destroyed
+    if (settlement.health <= 0) {
+      console.log('[GameState] attackSettlement: settlement destroyed!');
+      const settlementKey = `${settlement.coord.q},${settlement.coord.r}`;
+      this.settlements.delete(settlementKey);
+      
+      // Convert tile back to land
+      const tile = this.getTile(settlement.coord);
+      if (tile) {
+        tile.type = 'land';
+        tile.owner = null;
+      }
+    }
+    
+    // Check if attacker is destroyed
+    if (attacker.health <= 0) {
+      console.log('[GameState] attackSettlement: attacker destroyed!');
+      this.units = this.units.filter(u => u.id !== attackerUnitId);
+    }
+    
     return true;
   }
 
   // Check if settler can settle at current location
   canSettle(settler: Unit): boolean {
+    const debugSettle = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSettle');
+    
+    if (debugSettle) {
     console.log('[GameState] canSettle: checking settler', settler?.id, settler?.type);
+    }
+    
     if (settler.type !== 'settler') {
+      if (debugSettle) {
       console.log('[GameState] canSettle: not a settler');
+      }
       return false;
     }
 
     const tile = this.getTile(settler.coord);
     if (!tile) {
+      if (debugSettle) {
       console.log('[GameState] canSettle: no tile at settler location');
+      }
       return false;
     }
 
-    // Can settle on land or flight path, but not ocean, home tiles, or existing cities
-    const canSettle = tile.type === 'land' || tile.type === 'flightPath';
-    console.log('[GameState] canSettle: tile type', tile.type, 'canSettle:', canSettle);
+    // Cannot settle on ocean or existing cities
+    if (tile.type === 'ocean' || tile.type === 'city') {
+      if (debugSettle) {
+        console.log('[GameState] canSettle: invalid tile type (ocean or city)');
+      }
+      return false;
+    }
+
+    // Can settle on land, flight path, or home territory matching the settler's faction
+    const isHomeTerritory = (tile.type === 'usaHome' && settler.faction === 'usa') ||
+                           (tile.type === 'denmarkHome' && settler.faction === 'denmark');
+    const canSettle = tile.type === 'land' || tile.type === 'flightPath' || isHomeTerritory;
+    
+    if (debugSettle) {
+      console.log('[GameState] canSettle: tile type', tile.type, 'faction', settler.faction, 'isHomeTerritory', isHomeTerritory, 'canSettle:', canSettle);
+    }
+    
     return canSettle;
   }
 
@@ -734,32 +1547,31 @@ export class GameState {
   }
 
   private async generateMap(): Promise<void> {
+    console.log('[GameState] generateMap: start');
     console.time('[GameState] generateMap total');
     
     // Try JSON map first (default), fallback to SVG
     const jsonPath = `${import.meta.env.BASE_URL || '/'}maps/week3-map.json`;
     const svgPath = `${import.meta.env.BASE_URL || '/'}maps/week3-map.svg`;
     
-    // Check if JSON map exists
-    let useJson = true;
+    console.log('[GameState] generateMap: Will try JSON path:', jsonPath);
+    console.log('[GameState] generateMap: Will fallback to SVG path:', svgPath);
+    
+    // Try JSON map first - use try/catch instead of brittle HEAD check
     try {
-      const jsonResponse = await fetch(jsonPath, { method: 'HEAD' });
-      if (!jsonResponse.ok) {
-        useJson = false;
-      }
-    } catch {
-      useJson = false;
-    }
-    
-    if (useJson) {
-      console.log('[GameState] generateMap: Loading JSON map from', jsonPath);
+      console.log('[GameState] generateMap: Attempting to load JSON map from', jsonPath);
       await this.loadJsonMap(jsonPath);
-    } else {
-      console.log('[GameState] generateMap: JSON map not found, falling back to SVG from', svgPath);
+      console.log('[GameState] generateMap: JSON map loaded successfully. Tiles:', this.tiles.size, 'Units:', this.units.length, 'Overlay:', this.mapOverlay ? 'present' : 'missing');
+    } catch (error) {
+      console.warn('[GameState] generateMap: JSON map load failed, falling back to SVG:', error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      console.log('[GameState] generateMap: JSON load exception:', errorMessage);
+      console.log('[GameState] generateMap: Falling back to SVG from', svgPath);
       await this.loadSvgMap(svgPath);
+      console.log('[GameState] generateMap: SVG map loaded. Tiles:', this.tiles.size, 'Units:', this.units.length);
     }
     
-    console.log('[GameState] generateMap: Complete. Total tiles:', this.tiles.size);
+    console.log('[GameState] generateMap: Complete. Total tiles:', this.tiles.size, 'Total units:', this.units.length);
     console.timeEnd('[GameState] generateMap total');
   }
   
@@ -768,6 +1580,18 @@ export class GameState {
     const { loadJsonMap } = await import('./map/loadJsonMap');
     
     const mapData = await loadJsonMap(jsonPath);
+    
+    // Immediate diagnostics after mapData load
+    console.log('[GameState] loadJsonMap: Map data loaded:', {
+      tilesCount: mapData.tiles.length,
+      overlaySrc: mapData.overlay?.src || 'none',
+      layout: mapData.layout ? { hexOrientation: mapData.layout.hexOrientation, hexSize: mapData.layout.hexSize } : 'none',
+    });
+    
+    // Guard: ensure we have input tiles
+    if (mapData.tiles.length === 0) {
+      throw new Error('Map JSON loaded but contains 0 tiles. Check map file.');
+    }
     
     // Store layout
     this.mapLayout = {
@@ -788,6 +1612,7 @@ export class GameState {
       console.log('[GameState] Map overlay loaded:', this.mapOverlay);
     } else {
       this.mapOverlay = null;
+      console.log('[GameState] Map overlay: not present in map data');
     }
     
     // Clear existing tiles
@@ -795,9 +1620,54 @@ export class GameState {
     this.mapBounds = [];
     
     // Create tiles from JSON
+    // Mark top 3 rows as non-playable (border tiles) instead of filtering them out
+    // Compute min/max coordinates from input for diagnostics
+    const inputRValues = mapData.tiles.map(t => t.r);
+    const minR = Math.min(...inputRValues);
+    const maxR = Math.max(...inputRValues);
+    
+    if (!Number.isFinite(minR)) {
+      throw new Error('minR is not finite - map data may be corrupted');
+    }
+    
+    // Mark top 3 rows as non-playable: tiles where r <= minR+2
+    const BORDER_TOP_R_THRESHOLD = minR + 2; // Top 3 rows: minR, minR+1, minR+2
+    let nonPlayableCount = 0;
+    
+    console.log('[GameState] loadJsonMap: Input tile range:', {
+      minR,
+      maxR,
+      totalInputTiles: mapData.tiles.length,
+      borderThreshold: BORDER_TOP_R_THRESHOLD,
+    });
+    
+    const totalTiles = mapData.tiles.length;
+    let createdCount = 0;
+    const PROGRESS_UPDATE_INTERVAL = 250; // Emit progress every 250 tiles (more frequent updates)
+    
     for (const tileData of mapData.tiles) {
+      createdCount++;
+      
+      // Emit periodic progress updates during tile creation
+      // BUG FIX: Emit every 250 tiles and always at the final count
+      if (createdCount % PROGRESS_UPDATE_INTERVAL === 0 || createdCount === totalTiles) {
+        this.onProgress?.(`Building tiles (${createdCount}/${totalTiles})`);
+      }
+      
       const coord: HexCoord = { q: tileData.q, r: tileData.r };
       const key = `${tileData.q},${tileData.r}`;
+      
+      // Mark border tiles (top 3 rows) as non-playable
+      const isBorderTile = tileData.r <= BORDER_TOP_R_THRESHOLD;
+      // Mark all tiles with r <= -22 as non-playable (not part of the board)
+      const isRMinus22OrLess = tileData.r <= -22;
+      // Mark all tiles with r >= 25 as non-playable (not part of the board)
+      const isR25OrGreater = tileData.r >= 25;
+      const isNonPlayable = isBorderTile || isRMinus22OrLess || isR25OrGreater;
+      
+      if (isNonPlayable) {
+        nonPlayableCount++;
+      }
       
       // Determine owner: use country if specified, otherwise null
       let owner: Faction | null = null;
@@ -815,8 +1685,51 @@ export class GameState {
         owner,
         color: tileData.color, // Preserve color if present
         region: tileData.region, // Preserve region if present
+        isPlayable: !isNonPlayable, // Mark border tiles, r <= -22, and r >= 25 tiles as non-playable
       });
+      
+      // Only add playable tiles to mapBounds
+      if (!isNonPlayable) {
       this.mapBounds.push(coord);
+      }
+    }
+    
+    // BUG FIX: Always emit final progress update (ensures we always see 6561/6561)
+    // This is a safety net in case the loop didn't emit at the final count
+    const finalCount = this.tiles.size;
+    if (finalCount > 0) {
+      // Always emit final progress (even if already emitted in loop)
+      this.onProgress?.(`Building tiles (${finalCount}/${totalTiles})`);
+    }
+    
+    // Critical check: ensure we have playable tiles
+    const playableCount = Array.from(this.tiles.values()).filter(t => t.isPlayable !== false).length;
+    if (nonPlayableCount > 0) {
+      console.log(`[GameState] loadJsonMap: Marked ${nonPlayableCount} border tiles as non-playable (r <= ${BORDER_TOP_R_THRESHOLD})`);
+      console.log(`[GameState] loadJsonMap: Created ${this.tiles.size} total tiles (${playableCount} playable, ${nonPlayableCount} non-playable)`);
+      
+      if (playableCount === 0) {
+        throw new Error(`All tiles marked as non-playable! Non-playable: ${nonPlayableCount}, playable: ${playableCount}. Check BORDER_TOP_R_THRESHOLD (${BORDER_TOP_R_THRESHOLD}) vs actual map range (minR=${minR}, maxR=${maxR}).`);
+      }
+    }
+    
+    // Compute and log final tile coordinate range
+    const playableTiles = Array.from(this.tiles.values()).filter(t => t.isPlayable !== false);
+    if (playableTiles.length > 0) {
+      const finalRValues = playableTiles.map(t => t.coord.r);
+      const finalQValues = playableTiles.map(t => t.coord.q);
+      const finalMinR = Math.min(...finalRValues);
+      const finalMaxR = Math.max(...finalRValues);
+      const finalMinQ = Math.min(...finalQValues);
+      const finalMaxQ = Math.max(...finalQValues);
+      
+      console.log('[GameState] loadJsonMap: Final tile range after filtering:', {
+        minQ: finalMinQ,
+        maxQ: finalMaxQ,
+        minR: finalMinR,
+        maxR: finalMaxR,
+        totalTiles: playableTiles.length,
+      });
     }
     
     // Log tile type counts for verification
@@ -873,9 +1786,76 @@ export class GameState {
     
     console.log('[GameState] Region counts:', regionCounts);
     
+    // OCEAN FILL: Fill in missing ocean tiles within map bounds
+    // This ensures the entire map area is clickable and pathfinding works consistently
+    const playableTilesForBounds = Array.from(this.tiles.values()).filter(t => t.isPlayable !== false);
+    if (playableTilesForBounds.length > 0) {
+      const allRValues = playableTilesForBounds.map(t => t.coord.r);
+      const allQValues = playableTilesForBounds.map(t => t.coord.q);
+      const minQ = Math.min(...allQValues);
+      const maxQ = Math.max(...allQValues);
+      const minRForBounds = Math.min(...allRValues);
+      const maxR = Math.max(...allRValues);
+      
+      // Recompute border threshold from the original input (before ocean fill)
+      const inputRValues = mapData.tiles.map(t => t.r);
+      const originalMinR = Math.min(...inputRValues);
+      const oceanFillBorderThreshold = originalMinR + 2; // Top 3 rows: originalMinR, originalMinR+1, originalMinR+2
+      
+      console.log('[GameState] Ocean fill: computing bounds', { minQ, maxQ, minR: minRForBounds, maxR, borderThreshold: oceanFillBorderThreshold });
+      
+      let oceanTilesCreated = 0;
+      // Fill all hexes in bounding box that don't already exist
+      for (let q = minQ; q <= maxQ; q++) {
+        for (let r = minRForBounds; r <= maxR; r++) {
+          // Skip r <= -22 tiles (not part of the board)
+          if (r <= -22) {
+            continue;
+          }
+          // Skip r >= 25 tiles (not part of the board)
+          if (r >= 25) {
+            continue;
+          }
+          
+          const key = `${q},${r}`;
+          if (!this.tiles.has(key)) {
+            // Check if this is a border tile (top 3 rows) - use original input minR
+            const isBorderTile = r <= oceanFillBorderThreshold;
+            // Also mark r <= -22 and r >= 25 as non-playable (though we skip creating them)
+            const isRMinus22OrLess = r <= -22;
+            const isR25OrGreater = r >= 25;
+            const isNonPlayable = isBorderTile || isRMinus22OrLess || isR25OrGreater;
+            
+            this.tiles.set(key, {
+              coord: { q, r },
+              type: 'ocean',
+              owner: null,
+              isPlayable: !isNonPlayable, // Mark border tiles, r <= -22, and r >= 25 as non-playable
+            });
+            oceanTilesCreated++;
+            
+            // Only add playable tiles to mapBounds
+            if (!isNonPlayable) {
+              this.mapBounds.push({ q, r });
+            }
+          }
+        }
+      }
+      
+      if (oceanTilesCreated > 0) {
+        console.log(`[GameState] Ocean fill: created ${oceanTilesCreated} ocean tiles`);
+      }
+    }
+    
     // Create initial units from JSON if provided
+    // Filter out units in border rows (r >= 38)
     if (mapData.units && mapData.units.length > 0) {
       for (const unitData of mapData.units) {
+        // Skip units in border rows
+        if (unitData.r >= BORDER_TOP_R_THRESHOLD) {
+          continue;
+        }
+        
         const coord: HexCoord = { q: unitData.q, r: unitData.r };
         const unitId = `${unitData.faction}-${unitData.type}-${Date.now()}-${Math.random()}`;
         
@@ -893,8 +1873,14 @@ export class GameState {
     }
     
     // Create initial cities from JSON if provided
+    // Filter out cities in border rows (r >= 38)
     if (mapData.cities && mapData.cities.length > 0) {
       for (const cityData of mapData.cities) {
+        // Skip cities in border rows
+        if (cityData.r >= BORDER_TOP_R_THRESHOLD) {
+          continue;
+        }
+        
         const coord: HexCoord = { q: cityData.q, r: cityData.r };
         const key = `${cityData.q},${cityData.r}`;
         
@@ -915,6 +1901,8 @@ export class GameState {
           ownedHexes: new Set([key]),
           growthTurn: 0,
           productionCooldown: 0,
+          health: 100,
+          maxHealth: 100,
         };
         
         // Add adjacent hexes to settlement territory
@@ -1200,12 +2188,22 @@ export class GameState {
     let oceanTilesCreated = 0;
     for (let q = minQ; q <= maxQ; q++) {
       for (let r = minR; r <= maxR; r++) {
+        // Skip r <= -22 tiles (not part of the board)
+        if (r <= -22) {
+          continue;
+        }
+        // Skip r >= 25 tiles (not part of the board)
+        if (r >= 25) {
+          continue;
+        }
+        
         const key = `${q},${r}`;
         if (!this.tiles.has(key)) {
           this.tiles.set(key, {
             coord: { q, r },
             type: 'ocean',
             owner: null,
+            isPlayable: true, // Ocean fill tiles are playable (unless r <= -22 or r >= 25, which we skip)
           });
           oceanTilesCreated++;
           
@@ -1310,14 +2308,36 @@ export class GameState {
   }
 
   endTurn(): void {
-    this.turn++;
+    const debugMove = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugMove');
+    
+    // Switch to the other faction's turn
+    if (this.currentFactionTurn && this.settings) {
+      const aiFaction = this.getAIFaction();
+      // If it was the player's turn, switch to AI
+      // If it was the AI's turn, switch back to player
+      this.currentFactionTurn = this.currentFactionTurn === this.settings.faction ? aiFaction : this.settings.faction;
+    } else {
+      // Fallback: increment turn and use old logic
+      this.turn++;
+    }
+    
     this.selectedHex = null;
     this.selectedUnit = null;
     // Reset movement points for the current player's units
+    // All units have movementPoints in range 0..1 (ocean movement uses stepsUsed/3 cost)
     const currentPlayer = this.getCurrentPlayer();
     this.units.forEach((unit) => {
       if (unit.faction === currentPlayer) {
-        unit.movementPoints = unit.maxMovementPoints;
+        // All units get maxMovementPoints=1 and movementPoints=1 at turn start
+        // Ocean units can move 3 hexes because ocean cost is stepsUsed/3
+        unit.maxMovementPoints = 1;
+        unit.movementPoints = 1;
+        
+        if (debugMove) {
+          const currentTile = this.getTile(unit.coord);
+          const tileIsOcean = currentTile?.type === 'ocean';
+          console.log(`[GameState] TURN RESET unit=${unit.id} ocean?=${tileIsOcean} mp=1 (can move up to 3 ocean hexes if on ocean)`);
+        }
       }
     });
     
@@ -1536,9 +2556,24 @@ export class GameState {
     onBeforeUnitAct?: (unitId: string, coord: HexCoord) => Promise<void> | void;
     onAfterUnitAct?: (unitId: string, coord: HexCoord) => Promise<void> | void;
   }): Promise<void> {
-    const aiFaction = this.getCurrentPlayer();
+    // Verify it's actually the AI's turn
+    const aiFaction = this.getAIFaction();
+    const currentPlayer = this.getCurrentPlayer();
+    
+    if (currentPlayer !== aiFaction) {
+      console.warn(`[GameState] executeAITurn: Not AI's turn! Current player is ${currentPlayer}, AI is ${aiFaction}`);
+      return;
+    }
+    
+    // Double-check it's not the player's turn
+    if (this.settings && currentPlayer === this.settings.faction) {
+      console.warn(`[GameState] executeAITurn: Current player is the human player (${this.settings.faction}), not AI. Aborting.`);
+      return;
+    }
+    // Filter units that can move: need at least 1/3 movement point (for ocean) or 1 (for land)
+    // We check > 0 here and let moveUnit/getReachableHexes handle the specific thresholds
     const aiUnits = this.units.filter(
-      (u) => u.faction === aiFaction && u.health > 0 && u.movementPoints >= 1
+      (u) => u.faction === aiFaction && u.health > 0 && u.movementPoints > 0
     );
 
     // Process each unit that can act
@@ -1546,16 +2581,29 @@ export class GameState {
       // Call before callback
       await opts?.onBeforeUnitAct?.(aiUnit.id, { ...aiUnit.coord });
 
-      // Get reachable adjacent tiles
-      const reachable = this.getReachableHexes(aiUnit);
-      
-      if (reachable.length > 0) {
-        // Pick a random reachable tile
-        const randomMove = reachable[Math.floor(Math.random() * reachable.length)];
-        const moved = this.moveUnit(aiUnit, randomMove);
-        if (!moved) {
-          console.log('[GameState] AI move failed for unit', aiUnit.id);
-        }
+    // Get reachable adjacent tiles
+    const reachable = this.getReachableHexes(aiUnit);
+    
+    // BUG FIX: Filter out any hexes that don't exist in the tile map (safety check)
+    // This prevents AI from moving off the edge of the map
+    const validReachable = reachable.filter(hex => {
+      const tile = this.getTile(hex);
+      if (!tile) {
+        console.warn(`[GameState] executeAITurn: filtering out invalid hex (${hex.q},${hex.r}) - no tile exists`);
+        return false;
+      }
+      return true;
+    });
+    
+    if (validReachable.length > 0) {
+      // Pick a random reachable tile (from validated list)
+      const randomMove = validReachable[Math.floor(Math.random() * validReachable.length)];
+      const moved = this.moveUnit(aiUnit, randomMove);
+      if (!moved) {
+        console.log('[GameState] AI move failed for unit', aiUnit.id);
+      }
+      } else {
+        console.log(`[GameState] executeAITurn: unit ${aiUnit.id} has no valid reachable tiles (${reachable.length} reachable, ${validReachable.length} valid)`);
       }
 
       // Get unit after action (in case it moved or was removed)
@@ -1564,6 +2612,122 @@ export class GameState {
 
       // Call after callback
       await opts?.onAfterUnitAct?.(aiUnit.id, finalCoord);
+    }
+  }
+
+  /**
+   * Execute AI turn for local defenders (hostile to US)
+   * Local defenders prioritize attacking US units and settlements
+   */
+  async executeLocalDefendersTurn(): Promise<void> {
+    // Get all local defender units
+    const localDefenders = this.units.filter(
+      (u) => u.faction.startsWith('locals-') && u.health > 0 && u.movementPoints > 0
+    );
+
+    if (localDefenders.length === 0) return;
+
+    // Process each local defender
+    for (const defender of localDefenders) {
+      // Find nearest US unit or settlement
+      const usUnits = this.units.filter(u => u.faction === 'usa' && u.health > 0);
+      const usSettlements = Array.from(this.settlements.values()).filter(s => s.owner === 'usa');
+      
+      let target: { coord: HexCoord; priority: number } | null = null;
+      
+      // Check for adjacent US units (highest priority - attack immediately)
+      for (const usUnit of usUnits) {
+        const dist = this.hexDistance(defender.coord, usUnit.coord);
+        if (dist === 1) {
+          // Adjacent - attack if possible (for now, just move toward)
+          target = { coord: usUnit.coord, priority: 10 };
+          break;
+        }
+      }
+      
+      // If no adjacent target, find nearest US unit or settlement
+      if (!target) {
+        const allTargets: Array<{ coord: HexCoord; priority: number }> = [];
+        
+        for (const usUnit of usUnits) {
+          const dist = this.hexDistance(defender.coord, usUnit.coord);
+          allTargets.push({ coord: usUnit.coord, priority: 5 - dist }); // Closer = higher priority
+        }
+        
+        for (const settlement of usSettlements) {
+          const dist = this.hexDistance(defender.coord, settlement.coord);
+          if (dist === 1) {
+            // Adjacent settlement - attack it
+            this.attackSettlement(defender.id, settlement.id);
+            continue; // Skip movement for this defender
+          }
+          allTargets.push({ coord: settlement.coord, priority: 3 - dist });
+        }
+        
+        if (allTargets.length > 0) {
+          // Sort by priority (higher = better)
+          allTargets.sort((a, b) => b.priority - a.priority);
+          target = allTargets[0];
+        }
+      }
+      
+      // Move toward target if found
+      if (target) {
+        const reachable = this.getReachableHexes(defender);
+        const validReachable = reachable.filter(hex => {
+          const tile = this.getTile(hex);
+          return tile !== null;
+        });
+        
+        if (validReachable.length > 0) {
+          // Move toward target (pick closest reachable hex to target)
+          let bestMove: HexCoord | null = null;
+          let bestDist = Infinity;
+          
+          for (const hex of validReachable) {
+            const dist = this.hexDistance(hex, target.coord);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestMove = hex;
+            }
+          }
+          
+          if (bestMove) {
+            this.moveUnit(defender, bestMove);
+            
+            // Check if we're now adjacent to a settlement and can attack
+            const finalTile = this.getTile(bestMove);
+            if (finalTile) {
+              const adjacentSettlement = this.getSettlement(bestMove);
+              if (!adjacentSettlement) {
+                // Check adjacent hexes for settlements
+                const neighbors = this.getNeighbors(bestMove);
+                for (const neighbor of neighbors) {
+                  const neighborSettlement = this.getSettlement(neighbor);
+                  if (neighborSettlement && neighborSettlement.owner === 'usa') {
+                    this.attackSettlement(defender.id, neighborSettlement.id);
+                    break;
+                  }
+                }
+              } else if (adjacentSettlement.owner === 'usa') {
+                this.attackSettlement(defender.id, adjacentSettlement.id);
+              }
+            }
+          }
+        }
+      } else {
+        // No target found - move randomly
+        const reachable = this.getReachableHexes(defender);
+        const validReachable = reachable.filter(hex => {
+          const tile = this.getTile(hex);
+          return tile !== null;
+        });
+        
+        if (validReachable.length > 0) {
+          const randomMove = validReachable[Math.floor(Math.random() * validReachable.length)];
+          this.moveUnit(defender, randomMove);
+        }
+      }
     }
   }
 }

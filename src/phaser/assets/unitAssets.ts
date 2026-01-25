@@ -5,13 +5,13 @@
 export type UnitDisplayMode = 'land' | 'ocean';
 
 export interface UnitAssetKey {
-  faction: 'usa' | 'denmark';
-  unitType: 'army' | 'settler';
+  faction: 'usa' | 'denmark' | 'greenland' | 'locals-ca' | 'locals-eu' | 'locals-mx' | 'locals-na';
+  unitType: 'army' | 'settler' | 'greenland_defender' | 'local_defender';
   displayMode: UnitDisplayMode;
 }
 
 export interface SettlementAssetKey {
-  faction: 'usa' | 'denmark';
+  faction: 'usa' | 'denmark' | 'greenland';
   isInGreenland: boolean;
 }
 
@@ -20,6 +20,21 @@ export interface SettlementAssetKey {
  */
 export function getUnitTextureKey(key: UnitAssetKey): string {
   const { faction, unitType, displayMode } = key;
+  
+  // Greenland defenders use special sprites
+  if (faction === 'greenland' && unitType === 'greenland_defender') {
+    return 'gl-defender-up'; // Default to up sprite
+  }
+  
+  // Local defenders use region-specific sprites
+  if (unitType === 'local_defender') {
+    if (faction === 'locals-ca') return 'ca-army';
+    if (faction === 'locals-eu') return 'eu-army';
+    if (faction === 'locals-mx') return 'mx-army';
+    if (faction === 'locals-na') return 'na-army';
+    return 'ca-army'; // Fallback
+  }
+  
   const prefix = faction === 'usa' ? 'us' : 'dk';
   
   if (displayMode === 'ocean') {
@@ -61,6 +76,17 @@ export const UNIT_ASSET_PATHS: Record<string, string> = {
   'dk-ship-of-the-line': '/assets/units/denmark/dk-ship-of-the-line.png',
   'dk-settlement-greenland': '/assets/units/denmark/dk-settlement-greenland.png',
   'dk-settlement-continent': '/assets/units/denmark/dk-settlement-continent.png',
+  
+  // Greenland defenders
+  'gl-defender-left': '/assets/units/greenland/gl-defender-left.png',
+  'gl-defender-right': '/assets/units/greenland/gl-defender-right.png',
+  'gl-defender-up': '/assets/units/greenland/gl-defender-up.png',
+  
+  // Local defenders (world regions)
+  'ca-army': '/assets/units/world/ca-army.png',
+  'eu-army': '/assets/units/world/eu-army.png',
+  'mx-army': '/assets/units/world/mx-army.png',
+  'na-army': '/assets/units/world/na-army.png',
 };
 
 /**

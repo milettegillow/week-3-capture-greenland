@@ -1,10 +1,11 @@
 import { Scene } from 'phaser';
 import { HexCoord, Tile, Unit, Faction } from '../../game/gameState';
-import { axialToPixel } from '../../hex/hexMath';
+import { axialToPixel, pixelToAxial } from '../../hex/hexMath';
 import { classifyTerrain } from '../../game/map/classifyTerrain';
 import { CameraDirector, Side } from '../camera/CameraDirector';
 import { preloadUnitAssets, getUnitTextureKey, getSettlementTextureKey, UnitDisplayMode } from '../assets/unitAssets';
 import { getUnitVisualConfig } from '../assets/unitVisualConfig';
+import { logBoot } from '../../utils/bootLogger';
 
 // Pan duration constants (matching CameraDirector)
 const PAN_DURATION_TURN = 900;
@@ -39,11 +40,18 @@ export class HexGridScene extends Scene {
   private startPositionGraphics: Phaser.GameObjects.Graphics | null = null; // For visual aid
   private mapOverlayImage: Phaser.GameObjects.Image | null = null; // For gameplay map overlay
   private hasFittedCamera: boolean = false; // Track if camera has been fitted to map
+  private cameraFitRetryCount: number = 0; // Track retry attempts for deferred camera fitting
+  private userHasMovedCamera: boolean = false; // Track if user has manually moved camera
+  private hasInitialFit: boolean = false; // Track if initial camera fit has completed
+  private hasEmittedReady: boolean = false; // Track if boot:ready has been emitted
   private debugMap: boolean = false; // Debug mode flag
   private debugGrid: boolean = false; // Debug grid overlay flag
   private debugGridGraphics: Phaser.GameObjects.Graphics | null = null; // Debug grid graphics layer
   private debugMarkers: Phaser.GameObjects.Graphics[] = []; // Debug marker graphics
-  private hexHitZones: Map<string, Phaser.GameObjects.Polygon> = new Map(); // Polygon GameObjects for tile hit areas
+  private tileByKey: Map<string, Tile> = new Map(); // Fast lookup: "q,r" -> Tile
+  private hoverOutlineGraphics: Phaser.GameObjects.Graphics | null = null; // Reusable hover outline
+  private currentHoverHex: { q: number; r: number } | null = null; // Currently hovered hex
+  private redrawScheduled: boolean = false; // Track if redraw is already scheduled (coalesces multiple calls)
   private debugHitAreas: boolean = false; // Debug flag: show unit hit areas visually
   private unitHitAreaGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map(); // Debug graphics for unit hit areas
   private debugTerrain: boolean = false; // Debug flag: show terrain classification overlay
@@ -54,7 +62,11 @@ export class HexGridScene extends Scene {
   private regionDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent region debug overlay (calibration mode)
   private gameplayRegionDebugGfx: Phaser.GameObjects.Graphics | null = null; // Persistent region debug overlay (gameplay mode)
   private isDraggingRegion: boolean = false; // Track if we're currently dragging to paint regions
+  private debugClick: boolean = false; // Debug flag: enable debug click mode (?debugClick=1)
+  private debugClickOutline: Phaser.GameObjects.Graphics | null = null; // Reusable graphics for debug click outline
   private lastPaintedHexKey: string | null = null; // Last hex painted in current drag session
+  private _onTilePointerDown: ((pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => void) | null = null; // Stored handler to prevent double-binding
+  private _onTilePointerMove: ((pointer: Phaser.Input.Pointer) => void) | null = null; // Stored handler to prevent double-binding
   private isCalibrationMode: boolean = false; // Track if we're in calibration mode
   private calibrationPreviewMode: 'color' | 'terrain' | 'manual' | 'region' = 'color'; // Calibration preview mode
   private calibrationOceanThreshold: number = 25; // Ocean classification threshold for calibration
@@ -62,8 +74,12 @@ export class HexGridScene extends Scene {
   private regionMap: Map<string, string> = new Map(); // Region assignments: "q,r" -> region
   private cameraDirector: CameraDirector | null = null; // Cinematic camera controller
   private isDraggingCamera: boolean = false; // Track manual camera drag
-  private cameraDragStart: { x: number; y: number } | null = null; // Camera drag start position
-  private spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key for pan modifier
+  private isPanningCandidate: boolean = false; // Track if pointerdown might become a pan
+  private panStartScreen: { x: number; y: number } | null = null; // Screen position where pan started
+  private panStartWorld: { x: number; y: number } | null = null; // World position where pan started
+  private lastPointerScreen: { x: number; y: number } | null = null; // Last pointer screen position for delta calculation
+  private wasDraggingCamera: boolean = false; // Track if we were dragging during this pointer session (to suppress clicks)
+  private spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key (kept for backward compatibility, but not required)
 
   public getBackgroundImage(): Phaser.GameObjects.Image | null {
     return this.backgroundImage;
@@ -73,19 +89,19 @@ export class HexGridScene extends Scene {
     this.imageData = imageData;
     this.imageSamplingConfig = { scale, offsetX, offsetY, imgWidth, imgHeight };
     console.log('[calibrateMap] setImageDataForSampling', { imgWidth, imgHeight, scale, offsetX, offsetY });
-    this.redraw(); // Redraw to apply sampled colors
+    this.scheduleRedraw(); // Redraw to apply sampled colors
   }
 
   public setCalibrationPreviewMode(mode: 'color' | 'terrain' | 'manual' | 'region', oceanThreshold: number = -9): void {
     this.calibrationPreviewMode = mode;
     this.calibrationOceanThreshold = oceanThreshold;
     console.log('[calibrateMap] setCalibrationPreviewMode', { mode, oceanThreshold });
-    this.redraw(); // Redraw to apply preview mode
+    this.scheduleRedraw(); // Redraw to apply preview mode
   }
   
   public setRegionMap(regionMap: Map<string, string>): void {
     this.regionMap = new Map(regionMap);
-    this.redraw(); // Redraw to show updated regions
+    this.scheduleRedraw(); // Redraw to show updated regions
   }
   
   public getRegionMap(): Map<string, string> {
@@ -99,7 +115,7 @@ export class HexGridScene extends Scene {
     } else {
       this.manualTerrainMap.set(key, terrain);
     }
-    this.redraw(); // Redraw to show updated terrain
+    this.scheduleRedraw(); // Redraw to show updated terrain
   }
 
   public getManualTerrain(q: number, r: number): 'ocean' | 'land' | null {
@@ -239,9 +255,28 @@ export class HexGridScene extends Scene {
       throw new Error('hexSize must be set before calling setMapData(). Use updateHexSize() first.');
     }
     
-    this.tiles = tiles;
+    console.log('[HexGridScene] setMapData(): Received map data', {
+      tilesCount: tiles.length,
+      unitsCount: units.length,
+      hexSize: this.hexSize,
+    });
+    
+    console.log('[HexGridScene] setMapData(): Received map data', {
+      tilesCount: tiles.length,
+      unitsCount: units.length,
+      hexSize: this.hexSize,
+    });
+    
+    // Filter out non-playable tiles (border tiles, etc.)
+    this.tiles = tiles.filter(t => t.isPlayable !== false);
     this.units = units;
     this.hasFittedCamera = false; // Reset so camera fits on new map
+    
+    // Build fast lookup map for playable tiles only (used by global tile input handler)
+    this.tileByKey = new Map(this.tiles.map(t => [`${t.coord.q},${t.coord.r}`, t]));
+    
+    // Emit boot status: rendering tiles
+    this.emitBootStatus('Rendering tiles…');
     
     // Initialize CameraDirector if not already done
     if (!this.cameraDirector && this.hexSize !== null) {
@@ -371,6 +406,7 @@ export class HexGridScene extends Scene {
     }
 
     console.log('[HexGridScene] Setting map overlay:', overlay);
+    this.emitBootStatus('Loading overlay texture…');
 
     // Check if texture is already loaded
     const textureKey = 'map-overlay';
@@ -381,16 +417,55 @@ export class HexGridScene extends Scene {
       // Load texture first, then create image
       this.load.image(textureKey, overlay.src);
       this.load.once('filecomplete-image-' + textureKey, () => {
+        this.emitBootStatus('Overlay texture loaded');
         this.createOverlayImage(overlay, textureKey);
+      });
+      this.load.once('loaderror', (file: Phaser.Loader.File) => {
+        const errorMsg = `Overlay load error: ${file.key} from ${overlay.src}`;
+        this.emitBootError(errorMsg);
+        // Fallback to tile bounds
+        this.fitCameraToTilesBounds();
+        this.emitBootStatus('Camera fitted');
+        // BUG FIX: Emit boot:ready after error fallback
+        this.emitBootReadyOnce();
       });
       this.load.start();
     }
   }
 
   private createOverlayImage(overlay: { src: string; scale: number; offsetX: number; offsetY: number; opacity: number }, textureKey: string): void {
+    // Checkpoint: Overlay image creation started
+    this.emitBootStatus('Overlay image created');
+    
+    // Check if texture exists - if not, fallback immediately
     if (!this.textures.exists(textureKey)) {
-      console.error('[HexGridScene] Texture not loaded:', textureKey);
+      const errorMsg = `Overlay texture missing: ${textureKey}`;
+      console.error('[HexGridScene]', errorMsg);
+      this.game?.events.emit('boot:error', errorMsg);
+      // Fallback to tile bounds instead of hanging
+      this.emitBootStatus('Overlay missing; fitted to tiles');
+      this.fitCameraToTilesBounds();
+      this.emitBootStatus('Camera fitted');
+      // BUG FIX: Emit boot:ready after fallback fit
+      this.emitBootReadyOnce();
       return;
+    }
+    
+    // Validate texture dimensions
+    const texture = this.textures.get(textureKey);
+    if (!texture || !texture.source || texture.source[0]) {
+      const source = texture?.source?.[0];
+      if (!source || source.width <= 0 || source.height <= 0) {
+        const errorMsg = `Overlay texture invalid dimensions: ${textureKey}`;
+        console.error('[HexGridScene]', errorMsg);
+        this.game?.events.emit('boot:error', errorMsg);
+        this.emitBootStatus('Overlay invalid; fitted to tiles');
+        this.fitCameraToTilesBounds();
+        this.emitBootStatus('Camera fitted');
+        // BUG FIX: Emit boot:ready after fallback fit
+        this.emitBootReadyOnce();
+        return;
+      }
     }
 
     // Compute final position in the same coordinate space as hex grid
@@ -417,8 +492,14 @@ export class HexGridScene extends Scene {
     // Set depth to 0 (behind hex tiles which are at depth 1)
     this.mapOverlayImage.setDepth(0);
     
-    // Make it non-interactive so clicks pass through
+    // EMERGENCY FIX: Make it non-interactive so clicks pass through
     this.mapOverlayImage.disableInteractive();
+    // Double-check it's disabled
+    if (this.mapOverlayImage.input) {
+      this.mapOverlayImage.input.enabled = false;
+    }
+    
+    this.events.emit('scene-progress', 'Loading textures');
     
     console.log('[HexGridScene] Map overlay created:', {
       baseOffsets: { offsetX: this.offsetX, offsetY: this.offsetY },
@@ -430,26 +511,250 @@ export class HexGridScene extends Scene {
       origin: '0.5, 0.5',
     });
     
-    // Fit camera to overlay after it's created
-    if (!this.hasFittedCamera) {
-      this.fitCameraToOverlay();
-      this.hasFittedCamera = true;
-      
-      // Set camera bounds for CameraDirector
-      if (this.cameraDirector) {
-        const bounds = this.computeOverlayWorldBounds();
-        if (bounds) {
-          const padX = bounds.width * 0.05;
-          const padY = bounds.height * 0.05;
-          this.cameraDirector.setWorldBounds({
-            x: bounds.x - padX,
-            y: bounds.y - padY,
-            width: bounds.width + 2 * padX,
-            height: bounds.height + 2 * padY,
-          });
-        }
-      }
+    // Force layout refresh and fit camera after overlay is ready
+    this.emitBootStatus('Fitting camera…');
+    
+    // Force a layout/scale refresh without user interaction
+    if (this.scale && typeof (this.scale as any).refresh === 'function') {
+      (this.scale as any).refresh();
     }
+    window.dispatchEvent(new Event('resize'));
+    
+    // Defer camera fitting with retry limit
+    if (!this.hasFittedCamera) {
+      this.cameraFitRetryCount = 0;
+      const overlayCreateTime = performance.now();
+      this.time.delayedCall(0, () => {
+        const overlayTime = performance.now() - overlayCreateTime;
+        console.log(`[HexGridScene] Overlay image creation took ${overlayTime.toFixed(2)}ms`);
+        this.fitCameraToOverlaySafe();
+      });
+    }
+  }
+  
+  /**
+   * Fit camera to overlay safely with retries (non-blocking)
+   */
+  private fitCameraToOverlaySafe(): void {
+    if (this.hasInitialFit) {
+      return;
+    }
+    
+    const MAX_RETRIES = 30;
+    const RETRY_DELAY = 16; // ~1 frame at 60fps
+    
+    // Try overlay first
+    const overlayBounds = this.computeOverlayWorldBounds();
+    const camera = this.cameras.main;
+    const viewportWidth = camera.width;
+    const viewportHeight = camera.height;
+    
+    // Check if conditions are met
+    const overlayValid = overlayBounds && 
+        Number.isFinite(overlayBounds.width) && overlayBounds.width > 0 &&
+        Number.isFinite(overlayBounds.height) && overlayBounds.height > 0;
+    const cameraValid = viewportWidth > 0 && viewportHeight > 0;
+    
+    if (overlayValid && cameraValid) {
+      // All conditions met - fit to overlay
+      const cameraFitStartTime = performance.now();
+      this.fitCameraToOverlay();
+      const cameraFitTime = performance.now() - cameraFitStartTime;
+      console.log(`[HexGridScene] Camera fit took ${cameraFitTime.toFixed(2)}ms`);
+      this.hasFittedCamera = true;
+      this.hasInitialFit = true;
+      this.emitBootStatus('Camera fitted');
+      // Center camera on player start after fitting
+      this.focusCameraOnPlayerStart();
+      // BUG FIX: Emit boot:ready after successful camera fit
+      this.emitBootReadyOnce();
+      return;
+    }
+    
+    // Conditions not met - retry or fallback
+    this.cameraFitRetryCount++;
+    if (this.cameraFitRetryCount < MAX_RETRIES) {
+      // Emit progress heartbeat
+      this.emitBootStatus(`Fitting camera… (retry ${this.cameraFitRetryCount}/${MAX_RETRIES})`);
+      this.time.delayedCall(RETRY_DELAY, () => this.fitCameraToOverlaySafe());
+      return;
+    }
+    
+    // Max retries reached - fallback to tiles
+    if (!overlayValid) {
+      this.emitBootStatus('Overlay missing; fitted to tiles');
+    } else {
+      this.emitBootStatus('Camera size not ready; fitted to tiles');
+    }
+    const cameraFitStartTime = performance.now();
+    this.fitCameraToTilesBounds();
+    const cameraFitTime = performance.now() - cameraFitStartTime;
+    console.log(`[HexGridScene] Camera fit (fallback) took ${cameraFitTime.toFixed(2)}ms`);
+    this.emitBootStatus('Camera fitted');
+    // Center camera on player start after fitting
+    this.focusCameraOnPlayerStart();
+    // BUG FIX: Emit boot:ready after fallback camera fit
+    this.emitBootReadyOnce();
+  }
+  
+  /**
+   * Get player start hex from units or settlements
+   */
+  private getPlayerStartHex(playerFaction: 'usa' | 'denmark'): HexCoord | null {
+    if (!this.units || this.units.length === 0) {
+      return null;
+    }
+    
+    // Find starting units for the player faction
+    const playerUnits = this.units.filter(u => u.faction === playerFaction);
+    
+    if (playerUnits.length > 0) {
+      // Use first unit's position (can be enhanced to use average if multiple units)
+      return { q: playerUnits[0].coord.q, r: playerUnits[0].coord.r };
+    }
+    
+    // Fallback: check for starting settlements (if settlements are stored in scene)
+    // For now, return null if no units found
+    return null;
+  }
+  
+  /**
+   * Focus camera on player start position
+   */
+  private focusCameraOnPlayerStart(): void {
+    const debugCamera = new URLSearchParams(window.location.search).get('debugCamera') === '1';
+    
+    // Get player faction from registry
+    const playerFaction = this.game.registry.get('playerFaction') as 'usa' | 'denmark' | undefined;
+    
+    if (!playerFaction) {
+      if (debugCamera) {
+        console.log('[HexGridScene] focusCameraOnPlayerStart: No player faction in registry, skipping');
+      }
+      return;
+    }
+    
+    if (this.hexSize === null) {
+      if (debugCamera) {
+        console.log('[HexGridScene] focusCameraOnPlayerStart: hexSize is null, skipping');
+      }
+      return;
+    }
+    
+    // Get player start hex
+    const startHex = this.getPlayerStartHex(playerFaction);
+    
+    if (!startHex) {
+      if (debugCamera) {
+        console.log('[HexGridScene] focusCameraOnPlayerStart: No start hex found for faction', playerFaction);
+      }
+      return;
+    }
+    
+    // Convert hex to world coordinates
+    const worldPos = this.axialToPixel(startHex.q, startHex.r);
+    
+    if (debugCamera) {
+      console.log('[HexGridScene] focusCameraOnPlayerStart:', {
+        playerFaction,
+        startHex: { q: startHex.q, r: startHex.r },
+        worldPos: { x: worldPos.x, y: worldPos.y },
+      });
+    }
+    
+    // Center camera on player start (maintains current zoom)
+    this.cameras.main.centerOn(worldPos.x, worldPos.y);
+    
+    this.emitBootStatus(`Camera centered on ${playerFaction} start`);
+  }
+  
+  /**
+   * Fit camera to tile bounds (fallback when overlay is missing)
+   */
+  private fitCameraToTilesBounds(): void {
+    if (this.tiles.length === 0 || this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot fit to tiles: no tiles or hexSize');
+      return;
+    }
+    
+    // Compute bounds from all tile coordinates
+    const coords = this.tiles.map(t => t.coord);
+    const pixels = coords.map(c => this.axialToPixel(c.q, c.r));
+    
+    const minX = Math.min(...pixels.map(p => p.x));
+    const maxX = Math.max(...pixels.map(p => p.x));
+    const minY = Math.min(...pixels.map(p => p.y));
+    const maxY = Math.max(...pixels.map(p => p.y));
+    
+    // Add padding (one hex size on each side)
+    const pad = this.hexSize;
+    const boundsX = minX - pad;
+    const boundsY = minY - pad;
+    const boundsWidth = (maxX - minX) + 2 * pad;
+    const boundsHeight = (maxY - minY) + 2 * pad;
+    
+    // Validate bounds
+    if (!Number.isFinite(boundsWidth) || boundsWidth <= 0 ||
+        !Number.isFinite(boundsHeight) || boundsHeight <= 0) {
+      console.warn('[HexGridScene] Invalid tile bounds computed');
+      return;
+    }
+    
+    const camera = this.cameras.main;
+    const viewportWidth = camera.width;
+    const viewportHeight = camera.height;
+    
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      console.warn('[HexGridScene] Camera viewport not ready for tile bounds fit');
+      return;
+    }
+    
+    // Compute zoom to fit bounds
+    const zoomX = viewportWidth / boundsWidth;
+    const zoomY = viewportHeight / boundsHeight;
+    const computedZoom = Math.min(zoomX, zoomY);
+    
+    // Make camera start 4x more zoomed-in
+    const desiredZoom = computedZoom * 4;
+    const MIN_ZOOM = 0.1;
+    const MAX_ZOOM = 4.5;
+    const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, desiredZoom));
+    
+    // Center camera on bounds
+    const centerX = boundsX + boundsWidth / 2;
+    const centerY = boundsY + boundsHeight / 2;
+    
+    camera.setZoom(zoom);
+    camera.centerOn(centerX, centerY);
+    
+    // Set camera bounds
+    camera.setBounds(boundsX, boundsY, boundsWidth, boundsHeight);
+    
+    // Set camera bounds for CameraDirector
+    if (this.cameraDirector) {
+      this.cameraDirector.setWorldBounds({
+        x: boundsX,
+        y: boundsY,
+        width: boundsWidth,
+        height: boundsHeight,
+      });
+    }
+    
+    this.hasFittedCamera = true;
+    this.hasInitialFit = true;
+  }
+  
+  /**
+   * Emit boot:ready exactly once
+   */
+  private emitBootReady(): void {
+    if (this.hasEmittedReady) {
+      return;
+    }
+    
+    this.hasEmittedReady = true;
+    this.emitBoot('READY');
+    this.game?.events.emit('boot:ready');
   }
 
   public setBackgroundImage(imagePath: string, scale: number, offsetX: number, offsetY: number): void {
@@ -499,11 +804,21 @@ export class HexGridScene extends Scene {
     // Remove existing listeners
     this.input.off('pointerdown');
     
+    // EMERGENCY FIX: Only make background image interactive in calibration mode
+    if (this.backgroundImage) {
+      if (enabled) {
+        this.backgroundImage.setInteractive();
+      } else {
+        // EMERGENCY FIX: Explicitly disable when not in calibration mode
+        this.backgroundImage.disableInteractive();
+        return;
+      }
+    }
+    
     if (!enabled) return;
 
-    // Make background image interactive if it exists
+    // Make background image interactive if it exists (only if enabled)
     if (this.backgroundImage) {
-      this.backgroundImage.setInteractive();
       this.backgroundImage.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
         if (!this.backgroundImage || !onImageClick) return;
         
@@ -554,33 +869,154 @@ export class HexGridScene extends Scene {
     }
   }
 
+  /**
+   * Emit boot status message
+   */
+  private emitBoot(msg: string): void {
+    this.game?.events.emit('boot:status', msg);
+    console.log('[BOOT]', msg);
+  }
+  
+  /**
+   * Emit boot status (helper for consistency)
+   */
+  private emitBootStatus(msg: string): void {
+    this.game?.events.emit('boot:status', msg);
+    console.log('[BOOT]', msg);
+  }
+  
+  /**
+   * Emit boot:ready exactly once
+   */
+  private emitBootReadyOnce(): void {
+    if (this.hasEmittedReady) {
+      return;
+    }
+    this.hasEmittedReady = true;
+    this.emitBootStatus('READY');
+    this.game?.events.emit('boot:ready');
+  }
+  
+  /**
+   * Emit boot:error with helpful message
+   */
+  private emitBootError(err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[BOOT ERROR]', message);
+    this.game?.events.emit('boot:error', message);
+  }
+
   preload() {
+    this.emitBoot('Preloading textures…');
+    
     // Preload unit and settlement assets
     preloadUnitAssets(this);
+    
+    // Wire up loader progress events
+    this.load.on('progress', (progress: number) => {
+      const percent = Math.round(progress * 100);
+      this.emitBoot(`Loading assets ${percent}%`);
+      this.game?.events.emit('boot:progress', {
+        phase: 'assets',
+        progress: progress,
+        message: `Loading assets ${percent}%`,
+      });
+    });
+    
+    this.load.once('complete', () => {
+      this.emitBoot('Assets loaded');
+      this.game?.events.emit('boot:progress', {
+        phase: 'assets',
+        progress: 1,
+        message: 'Assets loaded',
+      });
+    });
   }
 
   create() {
+    this.emitBoot('Creating tiles');
+    this.game?.events.emit('boot:phase', { step: 1, total: 6, message: 'Creating tiles' });
+    
+    // Set up resize hook - re-run safe fit once after first real resize event
+    let hasHandledFirstResize = false;
+    this.scale.on('resize', () => {
+      if (!hasHandledFirstResize && !this.userHasMovedCamera && !this.hasFittedCamera) {
+        hasHandledFirstResize = true;
+        this.cameraFitRetryCount = 0;
+        this.time.delayedCall(0, () => this.fitCameraToOverlaySafe());
+      }
+    });
+    
     // Set up camera
     this.cameras.main.setBackgroundColor(0x1a1a2e);
     
-    // Note: setTopOnly(true) means only the topmost interactive object receives clicks
-    // This is fine - units (depth 20) are above tiles (depth 10), so units get clicks when present
-    // When no unit is present, tile zones (depth 10) will receive clicks
-    this.input.setTopOnly(true);
+    // 2) BUG FIX: Temporarily disable Phaser "topOnly" input filtering
+    // setTopOnly(true) prevents global pointerdown handlers from firing when there's no interactive object
+    // Since we removed per-tile hit areas and rely on global handler + coordinate conversion, we need setTopOnly(false)
+    // This allows the global handler to fire even when clicking empty tiles (no interactive object at that position)
+    // Units will still receive clicks because they're interactive and have higher depth
+    // TODO: Re-enable topOnly ONLY after we identify what was swallowing clicks
+    this.input.setTopOnly(false);
     
-    // Global pointer up handler to stop drag painting
-    this.input.on('pointerup', () => {
+    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+    if (DEBUG_INPUT) {
+      console.log('[HexGridScene] DEBUG_INPUT enabled - setTopOnly(false) to allow tile clicks');
+      // Log all pointerdown events at the scene level
+      this.input.on('pointerdown', (pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
+        console.log('[HexGridScene] DEBUG INPUT - pointerdown (scene level):', {
+          worldX: pointer.worldX.toFixed(2),
+          worldY: pointer.worldY.toFixed(2),
+          currentlyOverCount: currentlyOver?.length || 0,
+          currentlyOver: currentlyOver?.map((obj: any) => ({
+            type: obj.type || 'unknown',
+            name: obj.name || 'unnamed',
+            depth: obj.depth || 0,
+            active: obj.active !== false,
+            visible: obj.visible !== false,
+            hasInput: !!obj.input,
+            inputEnabled: obj.input?.enabled !== false,
+            hasHitArea: !!obj.input?.hitArea,
+          })) || [],
+        });
+      });
+    }
+    
+    // Global pointer up handler to stop drag painting and camera panning
+    const onPointerUp = () => {
+      const debugPan = new URLSearchParams(window.location.search).get('debugPan') === '1';
+      
+      if (this.isDraggingCamera && debugPan) {
+        console.log('[CAMERA] pan ended');
+      }
+      
+      // Reset wasDraggingCamera after a short delay to allow click handlers to check it
+      const wasDragging = this.wasDraggingCamera;
       this.isDraggingRegion = false;
       this.lastPaintedHexKey = null;
       this.isDraggingCamera = false;
-      this.cameraDragStart = null;
-    });
+      this.isPanningCandidate = false;
+      this.panStartScreen = null;
+      this.panStartWorld = null;
+      this.lastPointerScreen = null;
+      
+      // Reset wasDraggingCamera after handlers have had a chance to check it
+      this.time.delayedCall(10, () => {
+        this.wasDraggingCamera = false;
+      });
+    };
     
-    // Setup Space key for pan modifier
+    // Remove existing handler if present
+    this.input.off('pointerup', onPointerUp);
+    this.input.on('pointerup', onPointerUp);
+    
+    // Setup Space key for pan modifier (kept for backward compatibility, but not required)
     this.spaceKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE) || null;
     
     // Setup manual camera controls (drag and zoom)
     this.setupCameraControls();
+    
+    // Setup global tile input handler (replaces per-tile polygons)
+    this.setupTileInput();
     
     // Log debug flags on scene creation
     console.log('[HexGridScene] Scene created with debug flags:', {
@@ -588,13 +1024,23 @@ export class HexGridScene extends Scene {
       debugGrid: this.debugGrid,
       debugHitAreas: this.debugHitAreas,
     });
+    
+    // Initial diagnostics
+    console.log('[HexGridScene] create(): Scene initialized', {
+      tilesCount: this.tiles.length,
+      unitsCount: this.units.length,
+      overlayExists: !!this.mapOverlayImage,
+      hexSize: this.hexSize,
+    });
   }
 
   /**
-   * Setup manual camera controls (Space+drag or right-click drag to pan, wheel to zoom)
+   * Setup manual camera controls (click+drag to pan, wheel to zoom)
    */
   private setupCameraControls(): void {
     const camera = this.cameras.main;
+    const debugPan = new URLSearchParams(window.location.search).get('debugPan') === '1';
+    const PAN_THRESHOLD = 6; // Pixels of movement before panning starts
 
     // Mouse wheel zoom with clamping
     this.input.on('wheel', (_pointer: Phaser.Input.Pointer, _gameObjects: any[], _deltaX: number, deltaY: number, _deltaZ: number) => {
@@ -608,45 +1054,382 @@ export class HexGridScene extends Scene {
       const MAX_ZOOM = 4.5;
       const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom + zoomDelta));
       camera.setZoom(newZoom);
+      this.userHasMovedCamera = true; // Mark that user has manually moved camera
     });
 
-    // Pan controls: Space + left drag OR right-click drag
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      // Check if we should start panning:
-      // (A) Space is held + left mouse button, OR
-      // (B) Right mouse button (no modifier needed)
-      const shouldPan = 
-        (this.spaceKey?.isDown && pointer.leftButtonDown()) ||
-        pointer.rightButtonDown();
-      
-      if (shouldPan) {
+    // Pan controls: click+drag (with threshold) OR right-click drag
+    // Store handler to prevent double-binding
+    const onCameraPointerDown = (pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
+      // Right-click always starts panning immediately
+      if (pointer.rightButtonDown()) {
+        if (debugPan) console.log('[CAMERA] pan started (right-click)');
         this.isDraggingCamera = true;
-        this.cameraDragStart = {
-          x: pointer.worldX,
-          y: pointer.worldY,
-        };
+        this.wasDraggingCamera = true;
+        this.userHasMovedCamera = true;
+        this.panStartScreen = { x: pointer.x, y: pointer.y };
+        this.panStartWorld = { x: pointer.worldX, y: pointer.worldY };
+        this.lastPointerScreen = { x: pointer.x, y: pointer.y };
         
         // Cancel cinematic if user manually drags
         if (this.cameraDirector && this.cameraDirector.isActive()) {
           this.cameraDirector.cancelCinematic();
         }
+        return;
       }
-    });
 
-    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
-      if (this.isDraggingCamera && this.cameraDragStart && pointer.isDown) {
-        const deltaX = this.cameraDragStart.x - pointer.worldX;
-        const deltaY = this.cameraDragStart.y - pointer.worldY;
+      // Left-click: check if we're over a unit first
+      if (pointer.leftButtonDown()) {
+        const overUnit = currentlyOver?.some((go: any) => 
+          go.getData?.('kind') === 'unit' || (go.name || '').startsWith('unit-')
+        );
         
-        camera.scrollX += deltaX;
-        camera.scrollY += deltaY;
+        // If over a unit, don't start pan candidate - let unit click handle it
+        if (overUnit) {
+          if (debugPan) console.log('[CAMERA] pan candidate blocked (over unit)');
+          return;
+        }
         
-        this.cameraDragStart = {
-          x: pointer.worldX,
-          y: pointer.worldY,
-        };
+        // Start pan candidate (will become pan if moved beyond threshold)
+        if (debugPan) console.log('[CAMERA] pan candidate start');
+        this.isPanningCandidate = true;
+        this.wasDraggingCamera = false; // Reset flag
+        this.panStartScreen = { x: pointer.x, y: pointer.y };
+        this.panStartWorld = { x: pointer.worldX, y: pointer.worldY };
+        this.lastPointerScreen = { x: pointer.x, y: pointer.y };
       }
+    };
+
+    // Remove existing handler if present
+    this.input.off('pointerdown', onCameraPointerDown);
+    this.input.on('pointerdown', onCameraPointerDown);
+
+    // Pan on pointer move
+    const onCameraPointerMove = (pointer: Phaser.Input.Pointer) => {
+      if (pointer.isDown) {
+        // Check if pan candidate should become active pan
+        if (this.isPanningCandidate && this.panStartScreen && this.lastPointerScreen) {
+          const dx = pointer.x - this.panStartScreen.x;
+          const dy = pointer.y - this.panStartScreen.y;
+          const distance = Math.sqrt(dx * dx + dy * dy);
+          
+          if (distance > PAN_THRESHOLD) {
+            // Threshold exceeded - start panning
+            if (debugPan) console.log('[CAMERA] pan started (threshold exceeded)', { distance: distance.toFixed(1) });
+            this.isDraggingCamera = true;
+            this.wasDraggingCamera = true;
+            this.isPanningCandidate = false;
+            this.userHasMovedCamera = true;
+            
+            // Cancel cinematic if user manually drags
+            if (this.cameraDirector && this.cameraDirector.isActive()) {
+              this.cameraDirector.cancelCinematic();
+            }
+          }
+        }
+        
+        // Perform panning if active
+        if (this.isDraggingCamera && this.lastPointerScreen) {
+          // Calculate screen delta and convert to world delta
+          const screenDeltaX = pointer.x - this.lastPointerScreen.x;
+          const screenDeltaY = pointer.y - this.lastPointerScreen.y;
+          
+          // Convert screen delta to world delta (accounting for zoom)
+          const worldDeltaX = screenDeltaX / camera.zoom;
+          const worldDeltaY = screenDeltaY / camera.zoom;
+          
+          camera.scrollX -= worldDeltaX;
+          camera.scrollY -= worldDeltaY;
+          
+          this.lastPointerScreen = { x: pointer.x, y: pointer.y };
+        }
+      }
+    };
+
+    // Remove existing handler if present
+    this.input.off('pointermove', onCameraPointerMove);
+    this.input.on('pointermove', onCameraPointerMove);
+  }
+
+  /**
+   * Setup global tile input handler (replaces per-tile polygons)
+   * CRITICAL FIX: Always bind handlers, guard at runtime if hexSize is null
+   */
+  private setupTileInput(): void {
+    // Always create reusable hover outline graphics (even if hexSize is null)
+    if (!this.hoverOutlineGraphics) {
+      this.hoverOutlineGraphics = this.add.graphics();
+      this.hoverOutlineGraphics.setDepth(12); // Above tiles, below units
+    }
+
+    // Prevent double-binding: remove existing handlers if they exist
+    if (this._onTilePointerDown) {
+      this.input.off('pointerdown', this._onTilePointerDown);
+    }
+    if (this._onTilePointerMove) {
+      this.input.off('pointermove', this._onTilePointerMove);
+    }
+
+    // DEBUG flag (shared across methods)
+    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+
+    // UNIFIED CLICK PIPELINE: Single handler routes all clicks (units and tiles) based on hex coordinates
+    console.log('[HexGridScene] setupTileInput: registering unified click handler', {
+      hexSize: this.hexSize,
+      debugClick: this.debugClick,
     });
+    
+    // Store handler function to prevent double-binding
+    this._onTilePointerDown = (pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
+      // RAW POINTER DEBUGGING (behind debugClick flag)
+      if (this.debugClick) {
+        console.log('[RAW POINTERDOWN]', {
+          world: `(${pointer.worldX.toFixed(1)},${pointer.worldY.toFixed(1)})`,
+          screen: `(${pointer.x},${pointer.y})`,
+          over: currentlyOver?.length || 0,
+        });
+      }
+      
+      // Runtime guard: check hexSize inside handler
+      if (this.hexSize === null) {
+        if (this.debugClick) {
+          console.warn('[TILE HANDLER] hexSize is null, cannot compute hex coordinates');
+        }
+        return;
+      }
+      
+      // Ignore camera-drag gestures
+      // Check if we were dragging camera (suppress click if we were)
+      if (this.wasDraggingCamera || this.isDraggingCamera) {
+        if (this.debugClick) {
+          console.log('[TILE HANDLER] ignoring click (was dragging camera)');
+        }
+        return;
+      }
+      
+      // Also ignore right-click (always pans)
+      if (pointer.rightButtonDown()) {
+        return;
+      }
+
+      // UNIFIED PIPELINE: Always compute clicked hex coordinates first
+      const { q, r } = pixelToAxial(
+        pointer.worldX,
+        pointer.worldY,
+        this.hexSize!,
+        this.offsetX,
+        this.offsetY
+      );
+      const key = `${q},${r}`;
+      
+      // DEBUG CLICK MODE: Always handle debug clicks, even if tile is missing or unit is over pointer
+      if (this.debugClick) {
+        const tile = this.tileByKey.get(key);
+        
+        // Draw visible outline on clicked hex (even if tile is missing)
+        this.drawDebugClickOutline(q, r);
+        
+        // Log tile info with consistent prefix
+        if (!tile) {
+          console.log(`[debugClick] hex=${q},${r} NO TILE (outside map bounds)`);
+        } else {
+          console.log(`[debugClick] hex=${q},${r} type=${tile.type} terrain=${tile.type} owner=${tile.owner ?? 'none'} region=${tile.region ?? 'none'} playable=${tile.isPlayable !== false}`);
+        }
+        
+        // Emit Phaser game event with tile info
+        this.game.events.emit('debug:tileClick', { 
+          q, 
+          r, 
+          key, 
+          hasTile: !!tile, 
+          tile: tile ? {
+            terrain: tile.type,
+            ownerFaction: tile.owner,
+            region: tile.region,
+            isPlayable: tile.isPlayable !== false,
+          } : null
+        });
+        
+        // In debug mode, don't process normal clicks - just show debug info
+        return;
+      }
+      
+      // Check if clicked hex exists in tile map
+      if (!this.tileByKey.has(key)) {
+        // Off-map click - ignore
+        return;
+      }
+      
+      // UNIFIED PIPELINE: Check if top object is a unit AND click is on that unit's hex
+      const top = currentlyOver?.[0] as any;
+      const isUnitTop = top?.getData?.('kind') === 'unit' || (top?.name || '').startsWith('unit-');
+      const clickedUnitHex = isUnitTop && 
+                            top.getData('unitQ') === q && 
+                            top.getData('unitR') === r;
+      
+      // EXPLICIT DEBUG LOGS
+      console.log('[INPUT] down', { 
+        q, 
+        r, 
+        key, 
+        top: top?.name || 'none', 
+        isUnitTop, 
+        clickedUnitHex, 
+        overCount: currentlyOver?.length || 0 
+      });
+      
+      // If click is on a unit's own hex, emit unit-clicked and return
+      if (clickedUnitHex) {
+        const unitId = top.getData('unitId');
+        console.log('[INPUT] unit click on own hex', { unitId, q, r });
+        this.events.emit('unit-clicked', unitId);
+        return;
+      }
+      
+      // Otherwise, treat as tile click (but suppress if we were dragging)
+      // Note: wasDraggingCamera is checked at the top of this handler, so we only get here if not dragging
+      console.log('[INPUT] forward hex-clicked', { q, r });
+      if ((this as any).anchorHexClickCallback) {
+        (this as any).anchorHexClickCallback(q, r);
+      } else {
+        this.events.emit('hex-clicked', q, r);
+      }
+
+      // Start drag for region painting (calibration mode, NOT in debugClick mode)
+      if (this.calibrationPreviewMode === 'region' && !this.debugClick) {
+        this.isDraggingRegion = true;
+        this.lastPaintedHexKey = key;
+      }
+    };
+    
+    // Bind the stored handler
+    this.input.on('pointerdown', this._onTilePointerDown);
+
+    // Handle region painting drag (pointermove while dragging)
+    // Store handler function to prevent double-binding
+    this._onTilePointerMove = (pointer: Phaser.Input.Pointer) => {
+      // Runtime guard: check hexSize inside handler
+      if (this.hexSize === null) {
+        return;
+      }
+      
+      // Skip if dragging camera
+      if (this.isDraggingCamera) {
+        return;
+      }
+
+      // Region painting drag (only in calibration mode, NOT in debugClick mode)
+      if (this.calibrationPreviewMode === 'region' && !this.debugClick && this.isDraggingRegion && pointer.isDown) {
+        const { q, r } = pixelToAxial(
+          pointer.worldX,
+          pointer.worldY,
+          this.hexSize!,
+          this.offsetX,
+          this.offsetY
+        );
+        const key = `${q},${r}`;
+        
+        // Only emit if hex changed and tile exists
+        if (key !== this.lastPaintedHexKey && this.tileByKey.has(key)) {
+          if ((this as any).anchorHexClickCallback) {
+            (this as any).anchorHexClickCallback(q, r);
+          } else {
+            this.events.emit('hex-clicked', q, r);
+          }
+          this.lastPaintedHexKey = key;
+        }
+      }
+
+      // Hover outline (when NOT dragging camera)
+      if (!this.isDraggingCamera && !this.isDraggingRegion) {
+        const { q, r } = pixelToAxial(
+          pointer.worldX,
+          pointer.worldY,
+          this.hexSize!,
+          this.offsetX,
+          this.offsetY
+        );
+        const key = `${q},${r}`;
+        const tile = this.tileByKey.get(key);
+
+        // Update hover outline
+        if (tile && (!this.currentHoverHex || this.currentHoverHex.q !== q || this.currentHoverHex.r !== r)) {
+          this.currentHoverHex = { q, r };
+          this.drawHoverOutline(q, r);
+        } else if (!tile && this.currentHoverHex) {
+          // Clear hover when off-map
+          this.clearHoverOutline();
+          this.currentHoverHex = null;
+        }
+      }
+    };
+    
+    // Bind the stored handler
+    this.input.on('pointermove', this._onTilePointerMove);
+  }
+
+  /**
+   * Draw hover outline for a hex
+   */
+  private drawHoverOutline(q: number, r: number): void {
+    if (!this.hoverOutlineGraphics || this.hexSize === null) {
+      return;
+    }
+
+    // Don't show hover if hex is selected
+    if (this.selectedHex && this.selectedHex.q === q && this.selectedHex.r === r) {
+      return;
+    }
+
+    const { x, y } = this.axialToPixel(q, r);
+    const points = this.getHexPoints(x, y);
+
+    this.hoverOutlineGraphics.clear();
+    this.hoverOutlineGraphics.lineStyle(1, 0xffff00, 1); // Yellow thin outline
+    this.hoverOutlineGraphics.beginPath();
+    this.hoverOutlineGraphics.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) {
+      this.hoverOutlineGraphics.lineTo(points[i].x, points[i].y);
+    }
+    this.hoverOutlineGraphics.closePath();
+    this.hoverOutlineGraphics.strokePath();
+  }
+
+  /**
+   * Clear hover outline
+   */
+  private clearHoverOutline(): void {
+    if (this.hoverOutlineGraphics) {
+      this.hoverOutlineGraphics.clear();
+    }
+  }
+
+  /**
+   * Draw debug click outline on a hex (for ?debugClick=1 mode)
+   */
+  private drawDebugClickOutline(q: number, r: number): void {
+    if (this.hexSize === null) {
+      return;
+    }
+
+    // Create or reuse debug click outline graphics
+    if (!this.debugClickOutline) {
+      this.debugClickOutline = this.add.graphics();
+      this.debugClickOutline.setDepth(30); // Above everything
+    }
+
+    const { x, y } = this.axialToPixel(q, r);
+    const points = this.getHexPoints(x, y);
+
+    // Draw bright red outline (thick, high visibility)
+    this.debugClickOutline.clear();
+    this.debugClickOutline.lineStyle(3, 0xff0000, 1.0); // Red, thick, fully opaque
+    this.debugClickOutline.beginPath();
+    this.debugClickOutline.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) {
+      this.debugClickOutline.lineTo(points[i].x, points[i].y);
+    }
+    this.debugClickOutline.closePath();
+    this.debugClickOutline.strokePath();
   }
 
   /**
@@ -678,13 +1461,6 @@ export class HexGridScene extends Scene {
     this.unitSelectionRings.forEach((g) => g.destroy());
     this.unitGroundingShadows.forEach((g) => g.destroy());
     this.unitBaseRings.forEach((g) => g.destroy());
-    this.hexHitZones.forEach((poly) => {
-      // Clean up debug outline if it exists
-      if ((poly as any).debugOutline) {
-        (poly as any).debugOutline.destroy();
-      }
-      poly.destroy();
-    });
     this.reachableHighlightGraphics.forEach((g) => g.destroy());
     this.ownershipHighlightGraphics.forEach((g) => g.destroy());
     this.territoryHighlightGraphics.forEach((g) => g.destroy());
@@ -714,20 +1490,24 @@ export class HexGridScene extends Scene {
     this.unitHitAreaGraphics.clear();
     this.unitOutlineSprites.clear();
     this.unitSelectionRings.clear();
-    this.hexHitZones.clear();
     this.reachableHighlightGraphics.clear();
     this.ownershipHighlightGraphics.clear();
     this.territoryHighlightGraphics.clear();
     this.debugMarkers = [];
     this.hexOutlineGraphics.clear();
 
-    // Create interactive hit areas for all tiles (invisible but clickable)
-    this.tiles.forEach((tile) => {
-      this.createHexHitArea(tile);
-    });
+    // Performance logging
+    console.time('HexGridScene.redraw');
+    const redrawStartTime = performance.now();
     
-    const hitAreaCount = this.hexHitZones.size;
-    console.log(`[HexGridScene] Created ${hitAreaCount} tile hit areas with Polygon.Contains (tiles: ${this.tiles.length})`);
+    // Diagnostics before drawing
+    console.log('[HexGridScene] redraw(): Starting redraw', {
+      tilesCount: this.tiles.length,
+      unitsCount: this.units.length,
+      overlayExists: !!this.mapOverlayImage,
+      overlayTextureExists: this.mapOverlayImage ? this.textures.exists('map-overlay') : false,
+      hexSize: this.hexSize,
+    });
     
     if (this.debugRegion && !this.isCalibrationMode) {
       console.log('[HexGridScene] redraw() completed with debugRegion enabled. Region overlay should be visible.');
@@ -744,33 +1524,35 @@ export class HexGridScene extends Scene {
           // Determine if settlement is in Greenland
           const isInGreenland = tile.region === 'greenland';
           
-          // Get settlement texture key
-          const textureKey = getSettlementTextureKey({
-            faction: tile.owner,
-            isInGreenland,
-          });
-          
-          // Remove old sprite if exists
-          const oldSprite = this.settlementSprites.get(key);
-          if (oldSprite) {
-            oldSprite.destroy();
-          }
-          
-          // Check if texture is loaded
-          if (this.textures.exists(textureKey)) {
-            // Create settlement sprite
-            const settlementSprite = this.add.sprite(x, y, textureKey);
-            settlementSprite.setOrigin(0.5, 0.5);
-            settlementSprite.setDepth(4); // Above hex tiles and ownership highlights (depth 3)
+          // Get settlement texture key (only for usa/denmark settlements)
+          if (tile.owner && (tile.owner === 'usa' || tile.owner === 'denmark')) {
+            const textureKey = getSettlementTextureKey({
+              faction: tile.owner,
+              isInGreenland,
+            });
             
-            // Scale to fit hex size - make settlements much bigger
-            const hexHeight = 2 * this.hexSize;
-            const targetHeight = 1.5 * hexHeight; // Increased from 0.8 to 1.2 for much bigger settlements
-            const spriteHeight = settlementSprite.height || 40;
-            const scale = targetHeight / spriteHeight;
-            settlementSprite.setScale(scale);
+            // Remove old sprite if exists
+            const oldSprite = this.settlementSprites.get(key);
+            if (oldSprite) {
+              oldSprite.destroy();
+            }
             
-            this.settlementSprites.set(key, settlementSprite);
+            // Check if texture is loaded
+            if (this.textures.exists(textureKey)) {
+              // Create settlement sprite
+              const settlementSprite = this.add.sprite(x, y, textureKey);
+              settlementSprite.setOrigin(0.5, 0.5);
+              settlementSprite.setDepth(4); // Above hex tiles and ownership highlights (depth 3)
+              
+              // Scale to fit hex size - make settlements much bigger
+              const hexHeight = 2 * this.hexSize;
+              const targetHeight = 1.5 * hexHeight; // Increased from 0.8 to 1.2 for much bigger settlements
+              const spriteHeight = settlementSprite.height || 40;
+              const scale = targetHeight / spriteHeight;
+              settlementSprite.setScale(scale);
+              
+              this.settlementSprites.set(key, settlementSprite);
+            }
           }
         }
         
@@ -778,11 +1560,63 @@ export class HexGridScene extends Scene {
       }
     });
 
-    // Draw hex tiles - always draw in gameplay mode (for outlines), and in debug/calibration modes
-    // In gameplay mode, we draw black outlines only (no fills)
+    // Draw hex tiles - optimized for gameplay mode
+    const tileDrawStartTime = performance.now();
+    const isCalibrationPreview = this.calibrationPreviewMode === 'terrain' || this.calibrationPreviewMode === 'manual' || this.calibrationPreviewMode === 'region';
+    const isGameplayMode = !this.debugMap && !isCalibrationPreview;
+    
+    if (isGameplayMode && this.mapOverlayImage) {
+      // PERFORMANCE FIX: In gameplay mode with overlay, batch draw all hex outlines into ONE Graphics object
+      // instead of creating one Graphics per tile (saves ~6561 GameObjects)
+      const hexGridGraphics = this.add.graphics();
+      hexGridGraphics.setDepth(1);
+      hexGridGraphics.lineStyle(1, 0x3b332b, 0.35); // Hex grid outline, 1px thick, color #3b332b, 35% opacity
+      hexGridGraphics.setBlendMode(Phaser.BlendModes.OVERLAY);
+      
+      const overlayBounds = this.computeOverlayWorldBounds();
+      let drawnCount = 0;
+      
+      this.tiles.forEach((tile) => {
+        const { x, y } = this.axialToPixel(tile.coord.q, tile.coord.r);
+        
+        // Only draw hexes within overlay bounds (if overlay exists)
+        if (overlayBounds) {
+          const hexRadius = this.hexSize || 25;
+          const padding = hexRadius * 0.5;
+          if (x < overlayBounds.x - padding || 
+              x > overlayBounds.x + overlayBounds.width + padding ||
+              y < overlayBounds.y - padding || 
+              y > overlayBounds.y + overlayBounds.height + padding) {
+            return; // Skip hexes outside overlay bounds
+          }
+        }
+        
+        const points = this.getHexPoints(x, y);
+        hexGridGraphics.beginPath();
+        hexGridGraphics.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i++) {
+          hexGridGraphics.lineTo(points[i].x, points[i].y);
+        }
+        hexGridGraphics.closePath();
+        hexGridGraphics.strokePath();
+        drawnCount++;
+      });
+      
+      // Store the single batched graphics object
+      this.hexGraphics.set('batched-grid', hexGridGraphics);
+      console.log(`[HexGridScene] Batched hex grid: ${drawnCount} hexes in 1 Graphics object`);
+    } else {
+      // Debug/calibration mode: create individual Graphics per tile (needed for per-tile colors/fills)
       this.tiles.forEach((tile) => {
         this.createHex(tile);
       });
+    }
+    
+    const tileDrawTime = performance.now() - tileDrawStartTime;
+    console.log(`[HexGridScene] Tile drawing took ${tileDrawTime.toFixed(2)}ms for ${this.tiles.length} tiles`);
+    
+    // BUG FIX: Emit "Tiles rendered" AFTER tiles are actually drawn, not before
+    this.emitBootStatus('Tiles rendered');
       
     // Only log terrain preview status if in terrain mode
       if (this.calibrationPreviewMode === 'terrain') {
@@ -832,6 +1666,9 @@ export class HexGridScene extends Scene {
         this.drawUnit(unit);
       }
     });
+    
+    // Checkpoint: Units created
+    this.emitBoot(`Units created (${this.units.length})`);
 
     // Draw terrain debug overlay if enabled (calibration mode only - filled hexes)
     if (this.debugTerrain && this.isCalibrationMode) {
@@ -856,155 +1693,110 @@ export class HexGridScene extends Scene {
     // Camera fitting is now handled by overlay creation (if overlay exists)
     // or can be called manually via fitCameraToOverlay()
     // Legacy tile-based fitting is disabled when overlay is present
+    
+    // Performance logging
+    const redrawTotalTime = performance.now() - redrawStartTime;
+    console.timeEnd('HexGridScene.redraw');
+    const objectCount = this.children.list.length;
+    console.log(`[HexGridScene] redraw() complete: ${objectCount} GameObjects in ${redrawTotalTime.toFixed(2)}ms`);
+    
+    // DEBUG: Log interactive objects after redraw
+    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+    if (DEBUG_INPUT) {
+      // List all interactive objects sorted by depth
+      const interactiveObjects: Array<{ obj: any; depth: number; name: string; type: string }> = [];
+      this.children.list.forEach((child: any) => {
+        if (child.input && child.input.enabled !== false) {
+          interactiveObjects.push({
+            obj: child,
+            depth: child.depth || 0,
+            name: child.name || 'unnamed',
+            type: child.type || 'unknown',
+          });
+        }
+      });
+      interactiveObjects.sort((a, b) => b.depth - a.depth); // Sort by depth descending
+      console.log(`[HexGridScene] Interactive objects after redraw (top 20 by depth):`, 
+        interactiveObjects.slice(0, 20).map(item => ({
+          type: item.type,
+          name: item.name,
+          depth: item.depth,
+          hasHitArea: !!item.obj.input?.hitArea,
+        }))
+      );
+      
+      // Check overlay and background image interactivity
+      if (this.mapOverlayImage) {
+        console.log('[HexGridScene] mapOverlayImage interactivity:', {
+          hasInput: !!this.mapOverlayImage.input,
+          inputEnabled: this.mapOverlayImage.input?.enabled !== false,
+          depth: this.mapOverlayImage.depth,
+        });
+      }
+      if (this.backgroundImage) {
+        console.log('[HexGridScene] backgroundImage interactivity:', {
+          hasInput: !!this.backgroundImage.input,
+          inputEnabled: this.backgroundImage.input?.enabled !== false,
+          depth: this.backgroundImage.depth,
+        });
+      }
+    }
+    
+    // Clear hover outline on redraw
+    this.clearHoverOutline();
+    this.currentHoverHex = null;
+    
+    // Reset redraw scheduled flag
+    this.redrawScheduled = false;
+    
+    // BUG FIX: Ensure boot completes even if overlay is never set
+    // This guarantees boot:ready fires after tiles and units are rendered
+    this.maybeFinishBootAfterRedraw();
+  }
+  
+  /**
+   * Check if boot can be completed after redraw (independent of overlay)
+   * BUG FIX: Makes boot completion independent of overlay path
+   */
+  private maybeFinishBootAfterRedraw(): void {
+    // Don't emit if already emitted
+    if (this.hasEmittedReady) {
+      return;
+    }
+    
+    // Don't emit if no tiles (map not loaded yet)
+    if (this.tiles.length === 0) {
+      return;
+    }
+    
+    // If camera hasn't been fitted yet, fit to tiles as fallback
+    if (!this.hasInitialFit && !this.hasFittedCamera) {
+      this.emitBootStatus('Fitting camera to tiles (fallback)');
+      this.fitCameraToTilesBounds();
+      this.hasInitialFit = true;
+      this.hasFittedCamera = true;
+    }
+    
+    // Emit boot:ready now that tiles and units are rendered
+    this.emitBootReadyOnce();
+  }
+  
+  /**
+   * Schedule a redraw on the next animation frame (coalesces multiple calls)
+   * BUG FIX: Prevents blocking the main thread during boot with multiple redraws
+   */
+  private scheduleRedraw(): void {
+    if (this.redrawScheduled) {
+      return; // Already scheduled, skip
+    }
+    this.redrawScheduled = true;
+    requestAnimationFrame(() => {
+      this.redraw();
+    });
   }
 
-  private createHexHitArea(tile: Tile): void {
-    if (this.hexSize === null) {
-      throw new Error('hexSize not set. Cannot create hex hit area.');
-    }
-    
-    const { q, r } = tile.coord;
-    const { x, y } = this.axialToPixel(q, r);
-    const key = `${q},${r}`;
-    
-    // Create hex polygon points as flat array: [x1, y1, x2, y2, ...]
-    // Points are in LOCAL coordinates relative to polygon position (x, y)
-    const localPoints = this.getHexPoints(0, 0);
-    const pts = localPoints.flatMap(p => [p.x, p.y]);
-    
-    // Verify polygon points
-    if (pts.length !== 12) {
-      console.error(`[HexGridScene] Polygon points incorrect: expected 12, got ${pts.length} for q=${q}, r=${r}`);
-    }
-    
-    // Create invisible polygon GameObject for hit detection
-    // Position at (x, y) which is the hex center
-    // Fill color 0x000000 (black) with alpha 0 (invisible)
-    const polyObj = this.add.polygon(x, y, pts, 0x000000, 0);
-    
-    // Set depth below units (units are at depth 20) but above overlay
-    polyObj.setDepth(10);
-    
-    // Set interactive with polygon hit area and correct callback
-    const polygon = new Phaser.Geom.Polygon(pts);
-    polyObj.setInteractive(polygon, Phaser.Geom.Polygon.Contains);
-    this.assertInteractiveOK(polyObj, `tile-hit-polygon-${key}`);
-    
-    // Debug visual: if debugHitAreas is enabled, make polygon slightly visible
-    if (this.debugHitAreas) {
-      polyObj.setFillStyle(0xff0000, 0.12); // Red fill with 12% opacity
-      // Add outline using Graphics overlay for debug
-      const debugOutline = this.add.graphics();
-      debugOutline.setDepth(11); // Just above polygon
-      debugOutline.lineStyle(2, 0xff0000, 1);
-      // Draw hex outline at polygon position
-      const worldPoints = localPoints.map(p => ({ x: x + p.x, y: y + p.y }));
-      debugOutline.beginPath();
-      debugOutline.moveTo(worldPoints[0].x, worldPoints[0].y);
-      for (let i = 1; i < worldPoints.length; i++) {
-        debugOutline.lineTo(worldPoints[i].x, worldPoints[i].y);
-      }
-      debugOutline.closePath();
-      debugOutline.strokePath();
-      // Store reference for cleanup
-      (polyObj as any).debugOutline = debugOutline;
-    }
-    
-    // Store tile coord on polygon for click handler
-    (polyObj as any).tileCoord = { q, r };
-    (polyObj as any).tileKey = key;
-    
-    // Log polygon construction for debugging (only first few to avoid spam)
-    if (this.hexHitZones.size < 5) {
-      console.log(`[HexGridScene] Created tile hit polygon: q=${q}, r=${r}, key=${key}, pts.length=${pts.length}, debugHitAreas=${this.debugHitAreas}`);
-    }
-    
-    // Hover highlight (only if not selected)
-    polyObj.on('pointerover', () => {
-      console.log(`[HexGridScene] tile pointerover: q=${q}, r=${r}, debugHitAreas=${this.debugHitAreas}`);
-      // Only show hover if this hex is not currently selected
-      if (!this.selectedHex || this.selectedHex.q !== q || this.selectedHex.r !== r) {
-        if (this.debugHitAreas) {
-          // Debug mode: thick red outline to show hit area
-          console.log(`[HexGridScene] Drawing debug hit area outline for q=${q}, r=${r}`);
-          this.drawHexOutline(x, y, 0xff0000, 3); // Red thick outline (lineWidth 3, alpha 1)
-        } else {
-          // Normal mode: yellow thin outline
-          this.drawHexOutline(x, y, 0xffff00, 1); // Yellow thin outline
-        }
-      }
-    });
-    
-    polyObj.on('pointerout', () => {
-      // Only clear if not selected (selection outline is managed by highlightHex)
-      if (!this.selectedHex || this.selectedHex.q !== q || this.selectedHex.r !== r) {
-        this.clearHexOutline(`${x},${y}`);
-      }
-      
-      // Draw hover outline for terrain debug mode
-      if (this.debugTerrain) {
-        this.drawHoverDebugOutline(x, y);
-      }
-    });
-    
-    polyObj.on('pointerout', () => {
-      // Only clear if not selected (selection outline is managed by highlightHex)
-      if (!this.selectedHex || this.selectedHex.q !== q || this.selectedHex.r !== r) {
-        this.clearHexOutline(`${x},${y}`);
-      }
-      
-      // Clear hover debug outline
-      if (this.debugTerrain && this.hoverDebugGfx) {
-        this.hoverDebugGfx.clear();
-      }
-    });
-    
-    // Click handler with drag support for region painting
-    polyObj.on('pointerdown', () => {
-      console.log('[HexGridScene] TILE POINTERDOWN', { q, r, key, calibrationMode: this.calibrationPreviewMode, hasAnchorCallback: !!(this as any).anchorHexClickCallback });
-      
-      // Enhanced click diagnostics
-      const tile = this.tiles.find(t => t.coord.q === q && t.coord.r === r);
-      const terrain = tile?.type || 'unknown';
-      const passable = terrain !== 'ocean';
-      const hasTile = !!tile;
-      console.log('[HexGridScene] tile-clicked', { q, r, terrain, passable, hasTile });
-      
-      // Log region info if debugRegion is enabled
-      if (this.debugRegion && tile) {
-        console.log('[HexGridScene] tile', { q, r, type: tile.type, region: tile.region });
-      }
-      
-      // Clear hover outline (selection will be drawn by highlightHex)
-      this.clearHexOutline(`${x},${y}`);
-      
-      // Check if anchor mode is active (only in anchor mode, not in manual/terrain/region mode)
-      if ((this as any).anchorHexClickCallback) {
-        console.log('[HexGridScene] forwarding to anchorHexClickCallback');
-        (this as any).anchorHexClickCallback(q, r);
-      } else {
-        console.log('[HexGridScene] emitting hex-clicked event:', { q, r });
-        this.events.emit('hex-clicked', q, r);
-        // Start drag for region painting
-        if (this.calibrationPreviewMode === 'region') {
-          this.isDraggingRegion = true;
-          this.lastPaintedHexKey = key;
-        }
-      }
-    });
-    
-    // Support drag painting in region mode
-    polyObj.on('pointermove', () => {
-      if (this.calibrationPreviewMode === 'region' && this.isDraggingRegion && this.input.activePointer && this.input.activePointer.isDown && this.lastPaintedHexKey !== key) {
-        // Only paint if we haven't painted this hex in this drag session
-        console.log('[HexGridScene] drag painting hex:', { q, r, key });
-        this.events.emit('hex-clicked', q, r);
-        this.lastPaintedHexKey = key;
-      }
-    });
-    
-    this.hexHitZones.set(key, polyObj);
-  }
+  // REMOVED: createHexHitArea() - per-tile hit polygons removed for performance
+  // Using global tile input handler (setupTileInput) instead
 
   private createHex(tile: Tile): void {
     if (this.hexSize === null) {
@@ -1442,7 +2234,7 @@ export class HexGridScene extends Scene {
     // Create container at hex center
     const container = this.add.container(x, y);
     this.unitContainers.set(key, container);
-    container.setDepth(10);
+    // Depth will be set to 1000 after making it interactive (see below)
     
     // Get sprite dimensions for shadow/ring calculations
     const spriteWidth = sourceImage.width || 40;
@@ -1470,7 +2262,15 @@ export class HexGridScene extends Scene {
     baseRing.setDepth(8); // Below sprites but above shadow
     const isSelected = this.selectedUnitId === unit.id;
     const ringOpacity = isSelected ? 0.3 : 0.12; // Brighter when selected
-    const ringColor = unit.faction === 'denmark' ? 0xe74c3c : 0x3498db;
+    // Determine ring color based on faction
+    let ringColor = 0x3498db; // Default blue
+    if (unit.faction === 'denmark') {
+      ringColor = 0xe74c3c; // Red for Denmark
+    } else if (unit.faction === 'greenland') {
+      ringColor = 0x27ae60; // Green for Greenland
+    } else if (unit.faction.startsWith('locals-')) {
+      ringColor = 0xf39c12; // Orange for local defenders
+    }
     baseRing.lineStyle(1, ringColor, ringOpacity);
     baseRing.strokeEllipse(0, baseY, baseWidth, baseHeight);
     container.add(baseRing);
@@ -1504,22 +2304,59 @@ export class HexGridScene extends Scene {
     const hitAreaWidth = baseWidth;
     const hitAreaHeight = baseHeight;
     
-    // Create zone at unit position (hex center)
-    const zone = this.add.zone(x, y, hitAreaWidth * 2, hitAreaHeight * 2);
-    zone.setDepth(20); // Above hex tiles and unit containers
+    // EMERGENCY FIX: Container is NOT interactive - only the zone is
+    container.setDepth(1000);
+    // Ensure container is NOT interactive
+    if (container.input) {
+      container.disableInteractive();
+    }
     
-    // Use elliptical hit area positioned at base (centered at container origin)
-    const ellipse = new Phaser.Geom.Ellipse(0, baseY, hitAreaWidth, hitAreaHeight);
+    // EMERGENCY FIX: Shrink unit hit area to <= 0.8 * hexSize to prevent overlap with neighboring tiles
+    const maxHitSize = (this.hexSize || 25) * 0.8;
+    const baseW = Math.min(maxHitSize, hitAreaWidth);
+    const baseH = Math.min(maxHitSize, hitAreaHeight);
+    
+    // EMERGENCY FIX: Only the zone (with elliptical hit area) is interactive, not the container/sprite
+    // Create zone at world coordinates (x, y) - NOT as a child of container
+    const zone = this.add.zone(x, y, baseW, baseH);
+    zone.setDepth(20); // Above hex tiles and unit containers
+    // Do NOT add zone to container - it's a world object that tracks the unit position
+    // When unit moves, drawUnit() will be called again and recreate the zone at new position
+    
+    // Use elliptical hit area centered at zone position (x, y)
+    // Phaser Ellipse width/height are full dimensions, not radius
+    const ellipse = new Phaser.Geom.Ellipse(0, 0, baseW, baseH);
     zone.setInteractive(ellipse, Phaser.Geom.Ellipse.Contains);
     if (zone.input) {
       zone.input.cursor = 'pointer';
     }
     this.assertInteractiveOK(zone, `unit-hit-zone-${key}`);
     
-    zone.on('pointerdown', (_pointer: Phaser.Input.Pointer, _localX: number, _localY: number, event: Phaser.Types.Input.EventData) => {
-      console.log('[HexGridScene] unit-clicked:', unit.id, 'at', unit.coord);
-      event.stopPropagation();
+    // Tag zone as unit for tile input handler detection (with unit coord for hex comparison)
+    zone.setName(`unit-${unit.id}`);
+    zone.setData('kind', 'unit');
+    zone.setData('unitId', unit.id);
+    zone.setData('unitQ', unit.coord.q);
+    zone.setData('unitR', unit.coord.r);
+    
+    // Unit click handler on zone (only interactive element)
+    // UNIFIED PIPELINE: Emit unit-clicked but do NOT stop propagation - let global handler decide
+    zone.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      // Suppress unit click if we were dragging camera
+      if (this.wasDraggingCamera || this.isDraggingCamera) {
+        console.log('[HexGridScene] UNIT ZONE click suppressed (was dragging camera)', unit.id);
+        return;
+      }
+      
+      // UNIFIED PIPELINE: Remove stopPropagation - global handler will route correctly
+      // Just emit unit-clicked for selection; global handler will check if click is on unit's hex
+      console.log('[HexGridScene] UNIT ZONE clicked', unit.id, { 
+        unitQ: unit.coord.q, 
+        unitR: unit.coord.r 
+      });
+      // Emit unit-clicked but don't block - global handler will route based on hex coords
       this.events.emit('unit-clicked', unit.id);
+      // DO NOT call event.stopPropagation() - let global handler process the click
     });
     this.unitHitZones.set(key, zone);
     
@@ -1550,7 +2387,7 @@ export class HexGridScene extends Scene {
     
     // Draw unit background
     const bg = this.add.graphics();
-    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : 0x3498db, 0.9);
+    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : unit.faction === 'greenland' ? 0x27ae60 : 0x3498db, 0.9);
     bg.fillRoundedRect(-baseWidth / 2, -baseHeight / 2, baseWidth, baseHeight, 4);
     if (this.selectedUnitId === unit.id) {
       bg.lineStyle(3, 0xff0000, 1);
@@ -1572,6 +2409,47 @@ export class HexGridScene extends Scene {
     // Health indicator removed per user request
     
     container.setScale(scale);
+    container.setDepth(1000);
+    
+    // BUG FIX: For fallback units, also use a zone with elliptical hit area (not oversized container)
+    // This keeps hit areas consistent between normal and fallback rendering
+    // Create zone at world coordinates (x, y) - NOT as a child of container
+    const { x, y } = this.axialToPixel(unit.coord.q, unit.coord.r);
+    
+    // BUG FIX: Make fallback unit hit area smaller to avoid overlap with adjacent hexes
+    const fallbackBaseW = Math.min((this.hexSize || 25) * 0.9, baseWidth);
+    const fallbackBaseH = Math.min((this.hexSize || 25) * 0.65, baseHeight);
+    
+    const fallbackZone = this.add.zone(x, y, fallbackBaseW, fallbackBaseH);
+    fallbackZone.setDepth(20);
+    // Do NOT add zone to container - it's a world object that tracks the unit position
+    
+    // Use elliptical hit area centered at zone position (x, y)
+    const fallbackEllipse = new Phaser.Geom.Ellipse(0, 0, fallbackBaseW, fallbackBaseH);
+    fallbackZone.setInteractive(fallbackEllipse, Phaser.Geom.Ellipse.Contains);
+    if (fallbackZone.input) {
+      fallbackZone.input.cursor = 'pointer';
+    }
+    
+    // Tag zone as unit for tile input handler detection (with unit coord for hex comparison)
+    fallbackZone.setName(`unit-${unit.id}`);
+    fallbackZone.setData('kind', 'unit');
+    fallbackZone.setData('unitId', unit.id);
+    fallbackZone.setData('unitQ', unit.coord.q);
+    fallbackZone.setData('unitR', unit.coord.r);
+    
+    // Unit click handler on zone (only interactive element)
+    // UNIFIED PIPELINE: Emit unit-clicked but do NOT stop propagation - let global handler decide
+    fallbackZone.on('pointerdown', () => {
+      // UNIFIED PIPELINE: Remove stopPropagation - global handler will route correctly
+      // Just emit unit-clicked for selection; global handler will check if click is on unit's hex
+      console.log('[HexGridScene] UNIT ZONE (fallback) clicked', unit.id);
+      this.events.emit('unit-clicked', unit.id);
+      // DO NOT call event.stopPropagation() - let global handler process the click
+    });
+    
+    // Store zone for cleanup
+    this.unitHitZones.set(`unit-${unit.id}`, fallbackZone);
   }
 
   /**
@@ -2090,8 +2968,92 @@ export class HexGridScene extends Scene {
     return new Phaser.Geom.Rectangle(x, y, displayWidth, displayHeight);
   }
 
+
+  /**
+   * Try to fit camera with deferred retry mechanism.
+   * Only fits when overlay is ready and camera viewport is valid.
+   */
+  private tryFitCameraDeferred(): void {
+    const MAX_RETRIES = 5;
+    
+    // Refresh scale if available
+    if (this.scale && typeof (this.scale as any).refresh === 'function') {
+      (this.scale as any).refresh();
+    }
+    
+    // Try on next tick
+    this.time.delayedCall(0, () => {
+      if (this.tryFitCamera()) {
+        // Success - camera fitted
+        this.hasFittedCamera = true;
+        this.cameraFitRetryCount = 0;
+        
+        logBoot('Camera fit complete');
+        
+        // Set camera bounds for CameraDirector
+        if (this.cameraDirector) {
+          const bounds = this.computeOverlayWorldBounds();
+          if (bounds) {
+            const padX = bounds.width * 0.05;
+            const padY = bounds.height * 0.05;
+            this.cameraDirector.setWorldBounds({
+              x: bounds.x - padX,
+              y: bounds.y - padY,
+              width: bounds.width + 2 * padX,
+              height: bounds.height + 2 * padY,
+            });
+          }
+        }
+        
+        // Emit ready event for React to show canvas
+        this.events.emit('camera-ready');
+      } else {
+        // Failed - retry if we haven't exceeded max retries
+        this.cameraFitRetryCount++;
+        if (this.cameraFitRetryCount < MAX_RETRIES) {
+          this.time.delayedCall(50, () => {
+            this.tryFitCameraDeferred();
+          });
+        } else {
+          console.warn('[HexGridScene] Failed to fit camera after', MAX_RETRIES, 'retries');
+          // Still emit ready event to avoid blocking UI
+          this.events.emit('camera-ready');
+        }
+      }
+    });
+  }
+
+  /**
+   * Attempt to fit camera. Returns true if successful, false if conditions not met.
+   */
+  private tryFitCamera(): boolean {
+    const bounds = this.computeOverlayWorldBounds();
+    if (!bounds) {
+      return false;
+    }
+
+    const camera = this.cameras.main;
+    const viewportWidth = camera.width;
+    const viewportHeight = camera.height;
+    
+    // Check if camera viewport is valid
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      return false;
+    }
+    
+    // Check if overlay bounds are valid
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return false;
+    }
+    
+    // All conditions met - fit camera
+    this.fitCameraToOverlay();
+    return true;
+  }
+
   /**
    * Fit camera to overlay bounds (overlay is source-of-truth for camera fit).
+   * Assumes all preconditions are met (overlay exists, camera viewport valid, etc.)
    */
   private fitCameraToOverlay(): void {
     const bounds = this.computeOverlayWorldBounds();
@@ -2334,9 +3296,30 @@ export class HexGridScene extends Scene {
     tiles.forEach(tile => {
       const hexKey = `${tile.coord.q},${tile.coord.r}`;
       
+      // Skip tiles with r <= -22 (not part of the board, shouldn't have overlay)
+      if (tile.coord.r <= -22) {
+        return;
+      }
+      
+      // Skip tiles with r >= 25 (not part of the board, shouldn't have overlay)
+      if (tile.coord.r >= 25) {
+        return;
+      }
+      
+      // Skip non-playable tiles (they shouldn't have territory highlights)
+      if (tile.isPlayable === false) {
+        return;
+      }
+      
       // Greenland tiles are always red (overrides other colors)
       if (tile.region === 'greenland') {
         shouldHighlight.set(hexKey, 0xe74c3c); // Red
+        return;
+      }
+      
+      // All United States region tiles are blue (not just usaHome)
+      if (tile.region === 'usa') {
+        shouldHighlight.set(hexKey, 0x3498db); // Blue
         return;
       }
       
@@ -2481,7 +3464,10 @@ export class HexGridScene extends Scene {
   }
 
   public updateTiles(tiles: Tile[]): void {
-    this.tiles = tiles;
+    // Filter out non-playable tiles (border tiles, etc.)
+    this.tiles = tiles.filter(t => t.isPlayable !== false);
+    // Rebuild fast lookup map for playable tiles only
+    this.tileByKey = new Map(this.tiles.map(t => [`${t.coord.q},${t.coord.r}`, t]));
     // Redraw tiles
     this.hexGraphics.forEach((g) => g.destroy());
     this.cityLabels.forEach((l) => l.destroy());
@@ -2502,8 +3488,8 @@ export class HexGridScene extends Scene {
         const { x, y } = this.axialToPixel(t.coord.q, t.coord.r);
         const key = `city-${t.coord.q},${t.coord.r}`;
         
-        // Draw settlement sprite if owner exists
-        if (t.owner) {
+        // Draw settlement sprite if owner exists and is a valid settlement faction
+        if (t.owner && (t.owner === 'usa' || t.owner === 'denmark')) {
           const isInGreenland = t.region === 'greenland';
           const textureKey = getSettlementTextureKey({
             faction: t.owner,

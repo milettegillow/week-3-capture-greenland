@@ -8231,23 +8231,17 @@
     {
       "q": -22,
       "r": 20,
-      "terrain": "land",
-      "color": "#92af9e",
-      "region": "usa"
+      "terrain": "ocean"
     },
     {
       "q": -22,
       "r": 21,
-      "terrain": "land",
-      "color": "#558373",
-      "region": "usa"
+      "terrain": "ocean"
     },
     {
       "q": -22,
       "r": 22,
-      "terrain": "land",
-      "color": "#693634",
-      "region": "usa"
+      "terrain": "ocean"
     },
     {
       "q": -22,
@@ -13667,9 +13661,7 @@
     {
       "q": -10,
       "r": -21,
-      "terrain": "land",
-      "color": "#a1a394",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -10,
@@ -14145,16 +14137,12 @@
     {
       "q": -9,
       "r": -21,
-      "terrain": "land",
-      "color": "#a3ac94",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -9,
       "r": -20,
-      "terrain": "land",
-      "color": "#e6dcc4",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -9,
@@ -14619,23 +14607,17 @@
     {
       "q": -8,
       "r": -21,
-      "terrain": "land",
-      "color": "#ebbca1",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -8,
       "r": -20,
-      "terrain": "land",
-      "color": "#e5e2c3",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -8,
       "r": -19,
-      "terrain": "land",
-      "color": "#f2caad",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -8,
@@ -15105,9 +15087,7 @@
     {
       "q": -7,
       "r": -20,
-      "terrain": "land",
-      "color": "#cad9bf",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -7,
@@ -15566,9 +15546,7 @@
     {
       "q": -6,
       "r": -21,
-      "terrain": "land",
-      "color": "#f4c1ad",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -6,
@@ -15591,9 +15569,7 @@
     {
       "q": -6,
       "r": -17,
-      "terrain": "land",
-      "color": "#c7b3a8",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -6,
@@ -16036,9 +16012,7 @@
     {
       "q": -5,
       "r": -21,
-      "terrain": "land",
-      "color": "#b29b7c",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -5,
@@ -16049,23 +16023,17 @@
     {
       "q": -5,
       "r": -19,
-      "terrain": "land",
-      "color": "#edf6e1",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -5,
       "r": -18,
-      "terrain": "land",
-      "color": "#eff9e3",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -5,
       "r": -17,
-      "terrain": "land",
-      "color": "#979988",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -5,
@@ -16512,30 +16480,22 @@
     {
       "q": -4,
       "r": -20,
-      "terrain": "land",
-      "color": "#e0b3a8",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -4,
       "r": -19,
-      "terrain": "land",
-      "color": "#ebbdb3",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -4,
       "r": -18,
-      "terrain": "land",
-      "color": "#f1f6e2",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -4,
       "r": -17,
-      "terrain": "land",
-      "color": "#f7f5e4",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -4,
@@ -16970,37 +16930,27 @@
     {
       "q": -3,
       "r": -21,
-      "terrain": "land",
-      "color": "#fcf6e4",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -3,
       "r": -20,
-      "terrain": "land",
-      "color": "#dbbfaa",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -3,
       "r": -19,
-      "terrain": "land",
-      "color": "#f9f3de",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -3,
       "r": -18,
-      "terrain": "land",
-      "color": "#f9f1dd",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -3,
       "r": -17,
-      "terrain": "land",
-      "color": "#644236",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -3,
@@ -17432,23 +17382,17 @@
     {
       "q": -2,
       "r": -21,
-      "terrain": "land",
-      "color": "#dfe0ca",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -2,
       "r": -20,
-      "terrain": "land",
-      "color": "#faf9e4",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -2,
       "r": -19,
-      "terrain": "land",
-      "color": "#a07f70",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -2,
@@ -17892,16 +17836,12 @@
     {
       "q": -1,
       "r": -21,
-      "terrain": "land",
-      "color": "#afb09c",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -1,
       "r": -20,
-      "terrain": "land",
-      "color": "#6f5646",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": -1,
@@ -18355,9 +18295,7 @@
     {
       "q": 0,
       "r": -21,
-      "terrain": "land",
-      "color": "#f1ddca",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": 0,
@@ -18952,8 +18890,9 @@
     {
       "q": 1,
       "r": 0,
-      "terrain": "ocean",
-      "color": "#b6c2b1"
+      "terrain": "land",
+      "color": "#b6c2b1",
+      "region": "greenland"
     },
     {
       "q": 1,
@@ -31128,9 +31067,7 @@
     {
       "q": 27,
       "r": -21,
-      "terrain": "land",
-      "color": "#aebca0",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": 27,
@@ -34164,9 +34101,7 @@
     {
       "q": 34,
       "r": -21,
-      "terrain": "land",
-      "color": "#e8f1de",
-      "region": "greenland"
+      "terrain": "ocean"
     },
     {
       "q": 34,

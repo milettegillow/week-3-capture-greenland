@@ -7,7 +7,8 @@ export const createPhaserGame = (
   onHexClick: (q: number, r: number) => void,
   tiles: Tile[],
   units: Unit[],
-  layout?: { hexOrientation: 'pointy' | 'flat'; hexSize: number } | null
+  layout?: { hexOrientation: 'pointy' | 'flat'; hexSize: number } | null,
+  playerFaction?: 'usa' | 'denmark'
 ): Game => {
   const config: Types.Core.GameConfig = {
     type: Phaser.AUTO,
@@ -16,6 +17,10 @@ export const createPhaserGame = (
     parent: containerId,
     backgroundColor: '#2c3e50',
     scene: [HexGridScene],
+    scale: {
+      mode: Phaser.Scale.RESIZE,
+      autoCenter: Phaser.Scale.CENTER_BOTH,
+    },
     physics: {
       default: 'arcade',
       arcade: {
@@ -25,6 +30,11 @@ export const createPhaserGame = (
   };
 
   const game = new Game(config);
+  
+  // Store player faction in registry for scene access
+  if (playerFaction) {
+    game.registry.set('playerFaction', playerFaction);
+  }
   
   // Wait for scene to be ready, then set up
   const setupScene = () => {
