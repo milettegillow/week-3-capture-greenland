@@ -294,7 +294,23 @@ function App() {
       }
       
       // Use selectHex which handles both unit selection and movement
+      const selectedUnitBefore = gameState.getSelectedUnit();
+      const fromCoord = selectedUnitBefore ? { ...selectedUnitBefore.coord } : null;
+      
       gameState.selectHex(hex);
+      
+      // Check if a move succeeded and trigger SFX
+      const selectedUnitAfter = gameState.getSelectedUnit();
+      if (selectedUnitBefore && selectedUnitAfter && selectedUnitBefore.id === selectedUnitAfter.id) {
+        const toCoord = selectedUnitAfter.coord;
+        if (fromCoord && (fromCoord.q !== toCoord.q || fromCoord.r !== toCoord.r)) {
+          // Unit moved - trigger SFX
+          const scene = gameRef.current?.scene.getScene('HexGridScene') as any;
+          if (scene && typeof scene.onUnitMoved === 'function') {
+            scene.onUnitMoved(selectedUnitAfter.id, toCoord);
+          }
+        }
+      }
       
       updateDisplay();
     };

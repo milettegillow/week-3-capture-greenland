@@ -12,6 +12,13 @@ const PAN_DURATION_TURN = 900;
 const PAN_DURATION_UNIT = 650;
 
 export class HexGridScene extends Scene {
+  // BASE_URL helper for Vite public assets
+  private static readonly BASE = (import.meta as any).env?.BASE_URL ?? '/';
+  private static readonly baseUrl = HexGridScene.BASE.endsWith('/') ? HexGridScene.BASE : HexGridScene.BASE + '/';
+  private static publicUrl(path: string): string {
+    return HexGridScene.baseUrl + path.replace(/^\/+/, '');
+  }
+
   private hexSize: number | null = null; // Must be set from map layout, no default
   private hexGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private cityLabels: Map<string, Phaser.GameObjects.Text> = new Map();
@@ -22,6 +29,14 @@ export class HexGridScene extends Scene {
   private unitSelectionRings: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private unitGroundingShadows: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private unitBaseRings: Map<string, Phaser.GameObjects.Graphics> = new Map();
+  // Glide animation tracking
+  private unitLastHex: Map<string, string> = new Map(); // "q,r" format
+  private unitTweens: Map<string, Phaser.Tweens.Tween> = new Map();
+  // Movement SFX tracking (to prevent duplicate plays)
+  private lastMoveSfxKeyByUnit: Map<string, string> = new Map();
+  // Unit sprite tracking for land/ocean switching
+  private unitLastDisplayMode: Map<string, 'land' | 'ocean'> = new Map();
+  private unitSprite: Map<string, Phaser.GameObjects.Sprite> = new Map();
   private reachableHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private ownershipHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
   private territoryHighlightGraphics: Map<string, Phaser.GameObjects.Graphics> = new Map();
@@ -48,7 +63,9 @@ export class HexGridScene extends Scene {
   private debugGrid: boolean = false; // Debug grid overlay flag
   private debugGridGraphics: Phaser.GameObjects.Graphics | null = null; // Debug grid graphics layer
   private debugMarkers: Phaser.GameObjects.Graphics[] = []; // Debug marker graphics
-  private tileByKey: Map<string, Tile> = new Map(); // Fast lookup: "q,r" -> Tile
+  private tileByKey: Map<string, Tile> = new Map(); // Fast lookup: "q,r" -> Tile (playable only, for interactivity)
+  private tileByKeyAll: Map<string, Tile> = new Map(); // ALL tiles (land + ocean, playable + non-playable) for terrain/display decisions
+  private tileByKeyPlayable: Map<string, Tile> = new Map(); // Only playable tiles (for click restrictions)
   private hoverOutlineGraphics: Phaser.GameObjects.Graphics | null = null; // Reusable hover outline
   private currentHoverHex: { q: number; r: number } | null = null; // Currently hovered hex
   private redrawScheduled: boolean = false; // Track if redraw is already scheduled (coalesces multiple calls)
@@ -267,13 +284,17 @@ export class HexGridScene extends Scene {
       hexSize: this.hexSize,
     });
     
-    // Filter out non-playable tiles (border tiles, etc.)
+    // Filter out non-playable tiles (border tiles, etc.) for rendering
     this.tiles = tiles.filter(t => t.isPlayable !== false);
     this.units = units;
     this.hasFittedCamera = false; // Reset so camera fits on new map
     
-    // Build fast lookup map for playable tiles only (used by global tile input handler)
-    this.tileByKey = new Map(this.tiles.map(t => [`${t.coord.q},${t.coord.r}`, t]));
+    // Build lookup maps: ALL tiles (for terrain/display) and PLAYABLE tiles (for interactivity)
+    const keyForTile = (t: Tile) => `${t.coord.q},${t.coord.r}`;
+    this.tileByKeyAll = new Map(tiles.map(t => [keyForTile(t), t]));
+    this.tileByKeyPlayable = new Map(tiles.filter(t => t.isPlayable !== false).map(t => [keyForTile(t), t]));
+    // Keep tileByKey as alias for playable (for backward compatibility with click handlers)
+    this.tileByKey = this.tileByKeyPlayable;
     
     // Emit boot status: rendering tiles
     this.emitBootStatus('Rendering tiles…');
@@ -906,7 +927,59 @@ export class HexGridScene extends Scene {
     this.game?.events.emit('boot:error', message);
   }
 
+  /**
+   * Preload all SFX files using BASE_URL-safe paths
+   */
+  private preloadSfx() {
+    const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSfx') === '1';
+    
+    const sfxConfig = [
+      { key: 'sfx-move-sea', file: 'sfx/sfx-move-sea.mp3' },
+      { key: 'sfx-move-land-greenland', file: 'sfx/sfx-move-land-greenland.mp3' },
+      { key: 'sfx-move-land-world', file: 'sfx/sfx-move-land-world.mp3' },
+    ];
+    
+    sfxConfig.forEach(({ key, file }) => {
+      const url = HexGridScene.publicUrl(file);
+      if (debugSfx) {
+        console.log(`[SFX] loading ${key} from ${url}`);
+      }
+      this.load.audio(key, url);
+    });
+  }
+
   preload() {
+    const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSfx') === '1';
+    
+    // Add loader diagnostics (only when ?debugSfx=1)
+    if (debugSfx) {
+      this.load.on('complete', () => {
+        const keys = this.cache.audio.getKeys();
+        console.log('[SFX] loaded keys:', keys);
+        // Verify all 3 SFX keys exist
+        const expectedKeys = ['sfx-move-sea', 'sfx-move-land-greenland', 'sfx-move-land-world'];
+        expectedKeys.forEach(key => {
+          const exists = this.cache.audio.exists(key);
+          console.log(`[SFX] ${key} exists: ${exists}`);
+        });
+      });
+      this.load.on('loaderror', (file: any) => {
+        console.error('[SFX] loaderror', file?.key, file?.src);
+      });
+      this.load.on('filecomplete', (key: string) => {
+        if (key?.startsWith('sfx-')) {
+          const exists = this.cache.audio.exists(key);
+          console.log(`[SFX] filecomplete ${key}, exists: ${exists}`);
+        }
+      });
+    }
+
+    // Emit boot status for React overlay
+    this.game?.events.emit('boot:status', 'Loading audio…');
+
+    // Preload all SFX files
+    this.preloadSfx();
+    
     this.emitBoot('Preloading textures…');
     
     // Preload unit and settlement assets
@@ -936,6 +1009,52 @@ export class HexGridScene extends Scene {
   create() {
     this.emitBoot('Creating tiles');
     this.game?.events.emit('boot:phase', { step: 1, total: 6, message: 'Creating tiles' });
+    
+    // Debug log for SFX existence (only when ?debugSfx=1)
+    const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSfx') === '1';
+    if (debugSfx) {
+      console.log('[SFX] exists after create:', {
+        'sfx-move-land-world': this.cache.audio.exists('sfx-move-land-world'),
+        'sfx-move-land-greenland': this.cache.audio.exists('sfx-move-land-greenland'),
+        'sfx-move-sea': this.cache.audio.exists('sfx-move-sea'),
+        allKeys: this.cache.audio.getKeys()
+      });
+    }
+    
+    // Unlock audio on first interaction (to avoid browser autoplay restrictions)
+    this.input.once('pointerdown', () => {
+      const sm: any = this.sound;
+      if (debugSfx) {
+        console.log('[SFX] audio unlocked', { locked: sm.locked, state: sm.context?.state });
+      }
+      
+      // Attempt to unlock audio context
+      try {
+        if (sm.locked && typeof sm.unlock === 'function') {
+          sm.unlock();
+        }
+      } catch (e) {
+        if (debugSfx) console.warn('[SFX] unlock error', e);
+      }
+      
+      try {
+        if (sm.context && typeof sm.context.resume === 'function') {
+          const p = sm.context.resume();
+          // If resume returns a promise, avoid unhandled rejections
+          if (p && typeof (p as any).catch === 'function') {
+            (p as Promise<any>).catch((e) => {
+              if (debugSfx) console.warn('[SFX] audio resume failed', e);
+            });
+          }
+        }
+      } catch (e) {
+        if (debugSfx) console.warn('[SFX] audio resume threw', e);
+      }
+      
+      if (debugSfx) {
+        console.log('[SFX] audio unlocked/resumed', { locked: sm.locked, state: sm.context?.state });
+      }
+    });
     
     // Set up resize hook - re-run safe fit once after first real resize event
     let hasHandledFirstResize = false;
@@ -1223,16 +1342,19 @@ export class HexGridScene extends Scene {
       
       // DEBUG CLICK MODE: Always handle debug clicks, even if tile is missing or unit is over pointer
       if (this.debugClick) {
-        const tile = this.tileByKey.get(key);
+        // Use tileByKeyAll for terrain info (shows ocean/land even if non-playable)
+        const tileAll = this.tileByKeyAll.get(key);
+        // Use tileByKeyPlayable to check if clickable
+        const tilePlayable = this.tileByKeyPlayable.get(key);
         
         // Draw visible outline on clicked hex (even if tile is missing)
         this.drawDebugClickOutline(q, r);
         
-        // Log tile info with consistent prefix
-        if (!tile) {
+        // Log tile info with consistent prefix (use tileByKeyAll for terrain, show playable status)
+        if (!tileAll) {
           console.log(`[debugClick] hex=${q},${r} NO TILE (outside map bounds)`);
         } else {
-          console.log(`[debugClick] hex=${q},${r} type=${tile.type} terrain=${tile.type} owner=${tile.owner ?? 'none'} region=${tile.region ?? 'none'} playable=${tile.isPlayable !== false}`);
+          console.log(`[debugClick] hex=${q},${r} type=${tileAll.type} terrain=${tileAll.type} owner=${tileAll.owner ?? 'none'} region=${tileAll.region ?? 'none'} playable=${tileAll.isPlayable !== false} clickable=${!!tilePlayable}`);
         }
         
         // Emit Phaser game event with tile info
@@ -1450,17 +1572,18 @@ export class HexGridScene extends Scene {
   }
 
   private redraw(): void {
-    // Clear existing graphics
+    // Clear existing graphics (but NOT units - they are synced, not destroyed)
     this.hexGraphics.forEach((g) => g.destroy());
     this.cityLabels.forEach((l) => l.destroy());
     this.settlementSprites.forEach((s) => s.destroy());
-    this.unitContainers.forEach((c) => c.destroy());
-    this.unitHitZones.forEach((z) => z.destroy());
+    // UNITS: Do NOT destroy here - they are synced/updated in syncUnits() below
+    // this.unitContainers.forEach((c) => c.destroy()); // REMOVED - units are synced, not recreated
+    // this.unitHitZones.forEach((z) => z.destroy()); // REMOVED - zones are synced, not recreated
     this.unitHitAreaGraphics.forEach((g) => g.destroy());
-    this.unitOutlineSprites.forEach((s) => s.destroy());
-    this.unitSelectionRings.forEach((g) => g.destroy());
-    this.unitGroundingShadows.forEach((g) => g.destroy());
-    this.unitBaseRings.forEach((g) => g.destroy());
+    // this.unitOutlineSprites.forEach((s) => s.destroy()); // REMOVED - synced with containers
+    // this.unitSelectionRings.forEach((g) => g.destroy()); // REMOVED - synced with containers
+    // this.unitGroundingShadows.forEach((g) => g.destroy()); // REMOVED - synced with containers
+    // this.unitBaseRings.forEach((g) => g.destroy()); // REMOVED - synced with containers
     this.reachableHighlightGraphics.forEach((g) => g.destroy());
     this.ownershipHighlightGraphics.forEach((g) => g.destroy());
     this.territoryHighlightGraphics.forEach((g) => g.destroy());
@@ -1485,11 +1608,12 @@ export class HexGridScene extends Scene {
     this.hexGraphics.clear();
     this.cityLabels.clear();
     this.settlementSprites.clear();
-    this.unitContainers.clear();
-    this.unitHitZones.clear();
+    // UNITS: Do NOT clear here - they are synced, not recreated
+    // this.unitContainers.clear(); // REMOVED
+    // this.unitHitZones.clear(); // REMOVED
     this.unitHitAreaGraphics.clear();
-    this.unitOutlineSprites.clear();
-    this.unitSelectionRings.clear();
+    // this.unitOutlineSprites.clear(); // REMOVED - synced with containers
+    // this.unitSelectionRings.clear(); // REMOVED - synced with containers
     this.reachableHighlightGraphics.clear();
     this.ownershipHighlightGraphics.clear();
     this.territoryHighlightGraphics.clear();
@@ -1660,12 +1784,8 @@ export class HexGridScene extends Scene {
       this.drawGameplayRegionDebugOverlay();
     }
 
-    // Draw all units
-    this.units.forEach((unit) => {
-      if (unit.health > 0) {
-        this.drawUnit(unit);
-      }
-    });
+    // Sync units (update existing, create new, remove old) - with glide animations
+    this.syncUnits();
     
     // Checkpoint: Units created
     this.emitBoot(`Units created (${this.units.length})`);
@@ -2158,48 +2278,193 @@ export class HexGridScene extends Scene {
   }
 
   /**
+   * Calculate hex distance between two hex coordinates
+   */
+  private hexDistance(coord1: { q: number; r: number }, coord2: { q: number; r: number }): number {
+    const dq = coord2.q - coord1.q;
+    const dr = coord2.r - coord1.r;
+    return (Math.abs(dq) + Math.abs(dq + dr) + Math.abs(dr)) / 2;
+  }
+
+  /**
+   * Sync units: update existing, create new, remove old - with glide animations
+   */
+  private syncUnits(): void {
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot sync units: hexSize not set');
+      return;
+    }
+
+    const debugGlide = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugGlide');
+    const currentUnitIds = new Set<string>();
+
+    // Sync each unit in state
+    this.units.forEach((unit) => {
+      if (unit.health <= 0) return;
+
+      currentUnitIds.add(unit.id);
+      const key = `unit-${unit.id}`;
+      const newHexKey = `${unit.coord.q},${unit.coord.r}`;
+      const oldHexKey = this.unitLastHex.get(unit.id);
+
+      // Compute desired world position
+      const { x, y } = this.axialToPixel(unit.coord.q, unit.coord.r);
+
+      const container = this.unitContainers.get(key);
+      const zone = this.unitHitZones.get(key);
+
+      if (!container) {
+        // Unit doesn't exist - create it instantly
+        if (debugGlide) {
+          console.log('[GLIDE] Creating new unit', unit.id, 'at', newHexKey);
+        }
+        this.createUnit(unit);
+      } else {
+        // Unit exists - check if position changed
+        if (oldHexKey !== newHexKey) {
+          // Position changed - start glide animation
+          // Stop any existing tween
+          const existingTween = this.unitTweens.get(unit.id);
+          if (existingTween) {
+            existingTween.stop();
+            this.unitTweens.delete(unit.id);
+          }
+
+          // Calculate distance for duration
+          const oldCoord = oldHexKey ? (() => {
+            const [q, r] = oldHexKey.split(',').map(Number);
+            return { q, r };
+          })() : { q: unit.coord.q, r: unit.coord.r };
+          const steps = this.hexDistance(oldCoord, unit.coord);
+          // Fixed 1 second (1000ms) duration for all unit glides
+          const duration = 1000;
+
+          if (debugGlide) {
+            console.log('[GLIDE]', unit.id, oldHexKey, '->', newHexKey, 'duration', duration, 'steps', steps);
+          }
+
+          // Tween container position
+          const tween = this.tweens.add({
+            targets: container,
+            x,
+            y,
+            duration,
+            ease: 'Sine.easeInOut',
+            onComplete: () => {
+              // Ensure final position is exact
+              container.x = x;
+              container.y = y;
+              this.unitTweens.delete(unit.id);
+            },
+          });
+          this.unitTweens.set(unit.id, tween);
+
+          // Also tween zone position (hit area)
+          if (zone) {
+            this.tweens.add({
+              targets: zone,
+              x,
+              y,
+              duration,
+              ease: 'Sine.easeInOut',
+              onComplete: () => {
+                zone.x = x;
+                zone.y = y;
+              },
+            });
+          }
+
+          // Update last hex
+          this.unitLastHex.set(unit.id, newHexKey);
+        }
+        // If position didn't change, do nothing (no teleport, no tween)
+      }
+    });
+
+    // Cleanup removed units
+    this.unitContainers.forEach((container, key) => {
+      const unitId = key.replace('unit-', '');
+      if (!currentUnitIds.has(unitId)) {
+        // Unit no longer exists - destroy it
+        const tween = this.unitTweens.get(unitId);
+        if (tween) {
+          tween.stop();
+          this.unitTweens.delete(unitId);
+        }
+        container.destroy();
+        this.unitContainers.delete(key);
+        this.unitLastHex.delete(unitId);
+
+        // Clean up sprite tracking maps
+        this.unitSprite.delete(unitId);
+        this.unitLastDisplayMode.delete(unitId);
+
+        // Also clean up related objects
+        const zone = this.unitHitZones.get(key);
+        if (zone) {
+          zone.destroy();
+          this.unitHitZones.delete(key);
+        }
+        const outline = this.unitOutlineSprites.get(key);
+        if (outline) {
+          outline.destroy();
+          this.unitOutlineSprites.delete(key);
+        }
+        const ring = this.unitSelectionRings.get(key);
+        if (ring) {
+          ring.destroy();
+          this.unitSelectionRings.delete(key);
+        }
+        const shadow = this.unitGroundingShadows.get(key);
+        if (shadow) {
+          shadow.destroy();
+          this.unitGroundingShadows.delete(key);
+        }
+        const baseRing = this.unitBaseRings.get(key);
+        if (baseRing) {
+          baseRing.destroy();
+          this.unitBaseRings.delete(key);
+        }
+        const hitAreaGfx = this.unitHitAreaGraphics.get(key);
+        if (hitAreaGfx) {
+          hitAreaGfx.destroy();
+          this.unitHitAreaGraphics.delete(key);
+        }
+      }
+    });
+  }
+
+  /**
    * Determine unit display mode based on current tile terrain
    */
   private getUnitDisplayMode(unit: Unit): UnitDisplayMode {
-    const tile = this.tiles.find(t => t.coord.q === unit.coord.q && t.coord.r === unit.coord.r);
-    if (tile && tile.type === 'ocean') {
+    const key = `${unit.coord.q},${unit.coord.r}`;
+    const tile = this.tileByKeyAll.get(key);
+    if (!tile) {
+      console.warn(`[HexGridScene] getUnitDisplayMode: tile not found at (${unit.coord.q}, ${unit.coord.r}), defaulting to land`);
+      return 'land';
+    }
+    if (tile.type === 'ocean') {
       return 'ocean';
     }
     return 'land';
   }
 
-  private drawUnit(unit: Unit): void {
+  /**
+   * Create unit visuals once (assumes unit does not exist yet)
+   */
+  private createUnit(unit: Unit): void {
     if (unit.health <= 0) return;
 
     if (this.hexSize === null) {
-      console.warn('[HexGridScene] Cannot draw unit: hexSize not set');
+      console.warn('[HexGridScene] Cannot create unit: hexSize not set');
       return;
     }
 
     const { x, y } = this.axialToPixel(unit.coord.q, unit.coord.r);
     const key = `unit-${unit.id}`;
     
-    // Remove old unit container and related sprites if exists
-    const oldContainer = this.unitContainers.get(key);
-    if (oldContainer) {
-      oldContainer.destroy();
-    }
-    const oldOutline = this.unitOutlineSprites.get(key);
-    if (oldOutline) {
-      oldOutline.destroy();
-    }
-    const oldRing = this.unitSelectionRings.get(key);
-    if (oldRing) {
-      oldRing.destroy();
-    }
-    const oldShadow = this.unitGroundingShadows.get(key);
-    if (oldShadow) {
-      oldShadow.destroy();
-    }
-    const oldBaseRing = this.unitBaseRings.get(key);
-    if (oldBaseRing) {
-      oldBaseRing.destroy();
-    }
+    // This function assumes the unit does not exist yet - no cleanup needed
     
     // Determine display mode (land vs ocean)
     const displayMode = this.getUnitDisplayMode(unit);
@@ -2293,12 +2558,15 @@ export class HexGridScene extends Scene {
     sprite.setDepth(10);
     container.add(sprite);
     
+    // Store sprite and display mode for land/ocean switching
+    this.unitSprite.set(key, sprite);
+    this.unitLastDisplayMode.set(unit.id, displayMode);
+    
     // Selection ring is now handled by base ring (brightness changes when selected)
     // Keep selectionRings map for cleanup but don't create separate selection ring
     
     // Create hit area matching brass base (ellipse at bottom of sprite)
-    const oldZone = this.unitHitZones.get(key);
-    if (oldZone) oldZone.destroy();
+    // No need to check for oldZone - createUnit assumes unit doesn't exist
     
     // Compute hit area dimensions based on sprite and config (reuse baseWidth/baseHeight from above)
     const hitAreaWidth = baseWidth;
@@ -2316,12 +2584,11 @@ export class HexGridScene extends Scene {
     const baseW = Math.min(maxHitSize, hitAreaWidth);
     const baseH = Math.min(maxHitSize, hitAreaHeight);
     
-    // EMERGENCY FIX: Only the zone (with elliptical hit area) is interactive, not the container/sprite
-    // Create zone at world coordinates (x, y) - NOT as a child of container
-    const zone = this.add.zone(x, y, baseW, baseH);
+    // Create zone as child of container so it moves with the unit during tweens
+    // Zone position is relative to container (0, 0 since container is at unit position)
+    const zone = this.add.zone(0, 0, baseW, baseH);
     zone.setDepth(20); // Above hex tiles and unit containers
-    // Do NOT add zone to container - it's a world object that tracks the unit position
-    // When unit moves, drawUnit() will be called again and recreate the zone at new position
+    container.add(zone); // Add zone to container so it moves with unit
     
     // Use elliptical hit area centered at zone position (x, y)
     // Phaser Ellipse width/height are full dimensions, not radius
@@ -2368,9 +2635,173 @@ export class HexGridScene extends Scene {
       const debugGraphics = this.add.graphics();
       debugGraphics.setDepth(21);
       debugGraphics.lineStyle(2, 0x00ff00, 1);
-      debugGraphics.strokeEllipse(x, y + baseY, hitAreaWidth, hitAreaHeight);
+      debugGraphics.strokeEllipse(0, baseY, hitAreaWidth, hitAreaHeight);
+      container.add(debugGraphics); // Add to container so it moves with unit
       this.unitHitAreaGraphics.set(key, debugGraphics);
     }
+    
+    // Store last hex position after creation
+    this.unitLastHex.set(unit.id, `${unit.coord.q},${unit.coord.r}`);
+  }
+  
+  /**
+   * Refresh unit selection visual (base ring opacity) without recreating the unit
+   */
+  private refreshUnitSelectionVisual(unit: Unit): void {
+    const key = `unit-${unit.id}`;
+    const baseRing = this.unitBaseRings.get(key);
+    if (!baseRing) return;
+
+    const baseWidth = (baseRing as any)._baseWidth ?? 40;
+    const baseHeight = (baseRing as any)._baseHeight ?? 30;
+    const isSelected = this.selectedUnitId === unit.id;
+    const ringOpacity = isSelected ? 0.3 : 0.12;
+    // Determine ring color based on faction
+    const ringColor =
+      unit.faction === 'denmark' ? 0xe74c3c :
+      unit.faction === 'greenland' ? 0x27ae60 :
+      unit.faction.startsWith('locals-') ? 0xf39c12 :
+      0x3498db;
+
+    baseRing.clear();
+    baseRing.lineStyle(1, ringColor, ringOpacity);
+    baseRing.strokeEllipse(0, 0, baseWidth, baseHeight);
+  }
+  
+  /**
+   * Safe SFX playback helper - never blocks gameplay
+   */
+  private playSfx(key: string, volume = 0.6): void {
+    const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSfx') === '1';
+    if (!this.cache.audio.exists(key)) {
+      if (debugSfx) {
+        console.warn('[SFX] missing key (skipping)', { key, keys: this.cache.audio.getKeys() });
+      }
+      return; // IMPORTANT: do not affect movement
+    }
+    this.sound.play(key, { volume });
+    if (debugSfx) {
+      console.log('[SFX] play', key);
+    }
+  }
+
+  /**
+   * Called when a unit successfully moves - plays appropriate SFX based on destination
+   * 
+   * Rules:
+   * - If destination terrain is ocean → play sfx-move-sea
+   * - If destination terrain is land AND region is greenland → play sfx-move-land-greenland
+   * - If destination terrain is land AND region is NOT greenland → play sfx-move-land-world
+   */
+  public onUnitMoved(unitId: string, destCoord: HexCoord): void {
+    const destKey = `${destCoord.q},${destCoord.r}`;
+    // Use tileByKeyAll for terrain detection (includes all tiles, not just playable)
+    const tile = this.tileByKeyAll.get(destKey);
+    if (!tile) return;
+
+    const terrain = (tile.type ?? '').toLowerCase();
+    const region = (tile.region ?? '').toLowerCase();
+    const isOcean = terrain === 'ocean' || terrain === 'sea' || terrain === 'water';
+    const isGreenland = region === 'greenland';
+
+    // Choose SFX based on destination terrain and region
+    if (isOcean) {
+      this.playSfx('sfx-move-sea');
+    } else if (isGreenland) {
+      this.playSfx('sfx-move-land-greenland');
+    } else {
+      this.playSfx('sfx-move-land-world');
+    }
+  }
+
+  /**
+   * Play movement SFX if conditions are met (land tile, not Greenland)
+   * @deprecated Use onUnitMoved instead
+   */
+  private maybePlayMoveSfx(unitId: string, destTile: Tile | undefined, destKey: string): void {
+    const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSfx');
+    
+    if (!destTile) {
+      if (debugSfx) {
+        console.log('[SFX]', { unitId, destKey, tileType: undefined, region: undefined, played: false, reason: 'no tile' });
+      }
+      return;
+    }
+
+    const isOcean = destTile.type === 'ocean';
+    const region = (destTile.region ?? '').toLowerCase();
+    const isGreenland = region === 'greenland';
+
+    // For now we ONLY play world-land
+    if (isOcean) {
+      if (debugSfx) {
+        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'ocean' });
+      }
+      return;
+    }
+    if (isGreenland) {
+      if (debugSfx) {
+        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'greenland' });
+      }
+      return;
+    }
+
+    // Dedupe so repeated update passes don't replay
+    const last = this.lastMoveSfxKeyByUnit.get(unitId);
+    const sig = `world-land@${destKey}`;
+    if (last === sig) {
+      if (debugSfx) {
+        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'duplicate' });
+      }
+      return;
+    }
+    this.lastMoveSfxKeyByUnit.set(unitId, sig);
+
+    if (debugSfx) {
+      console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: true });
+    }
+
+    this.sound.play('sfx-move-land-world', { volume: 0.4 });
+  }
+
+  /**
+   * Destroy all visuals for a unit (cleanup helper)
+   */
+  private destroyUnitVisual(unitId: string): void {
+    const key = `unit-${unitId}`;
+
+    // Stop and remove tween
+    this.unitTweens.get(unitId)?.stop();
+    this.unitTweens.delete(unitId);
+    this.unitLastHex.delete(unitId);
+
+    // Destroy container (this will destroy all children including zone, sprites, etc.)
+    this.unitContainers.get(key)?.destroy();
+    this.unitContainers.delete(key);
+
+    // Destroy hit zone (if not already destroyed by container)
+    this.unitHitZones.get(key)?.destroy();
+    this.unitHitZones.delete(key);
+
+    // Destroy other related objects
+    this.unitOutlineSprites.get(key)?.destroy();
+    this.unitOutlineSprites.delete(key);
+
+    this.unitSelectionRings.get(key)?.destroy();
+    this.unitSelectionRings.delete(key);
+
+    this.unitGroundingShadows.get(key)?.destroy();
+    this.unitGroundingShadows.delete(key);
+
+    this.unitBaseRings.get(key)?.destroy();
+    this.unitBaseRings.delete(key);
+
+    this.unitHitAreaGraphics.get(key)?.destroy();
+    this.unitHitAreaGraphics.delete(key);
+    
+    // Clean up sprite tracking maps
+    this.unitSprite.delete(unitId);
+    this.unitLastDisplayMode.delete(unitId);
   }
 
   /**
@@ -2413,16 +2844,14 @@ export class HexGridScene extends Scene {
     
     // BUG FIX: For fallback units, also use a zone with elliptical hit area (not oversized container)
     // This keeps hit areas consistent between normal and fallback rendering
-    // Create zone at world coordinates (x, y) - NOT as a child of container
-    const { x, y } = this.axialToPixel(unit.coord.q, unit.coord.r);
-    
+    // Create zone as child of container so it moves with the unit during tweens
     // BUG FIX: Make fallback unit hit area smaller to avoid overlap with adjacent hexes
     const fallbackBaseW = Math.min((this.hexSize || 25) * 0.9, baseWidth);
     const fallbackBaseH = Math.min((this.hexSize || 25) * 0.65, baseHeight);
     
-    const fallbackZone = this.add.zone(x, y, fallbackBaseW, fallbackBaseH);
+    const fallbackZone = this.add.zone(0, 0, fallbackBaseW, fallbackBaseH);
     fallbackZone.setDepth(20);
-    // Do NOT add zone to container - it's a world object that tracks the unit position
+    container.add(fallbackZone); // Add zone to container so it moves with unit
     
     // Use elliptical hit area centered at zone position (x, y)
     const fallbackEllipse = new Phaser.Geom.Ellipse(0, 0, fallbackBaseW, fallbackBaseH);
@@ -3435,25 +3864,143 @@ export class HexGridScene extends Scene {
 
   public updateUnits(units: Unit[]): void {
     this.units = units;
-    // Redraw all units
-    this.unitContainers.forEach((c) => c.destroy());
-    this.unitHitZones.forEach((z) => z.destroy());
-    this.unitHitAreaGraphics.forEach((g) => g.destroy());
-    this.unitOutlineSprites.forEach((s) => s.destroy());
-    this.unitSelectionRings.forEach((g) => g.destroy());
-    this.unitGroundingShadows.forEach((g) => g.destroy());
-    this.unitBaseRings.forEach((g) => g.destroy());
-    this.unitContainers.clear();
-    this.unitHitZones.clear();
-    this.unitHitAreaGraphics.clear();
-    this.unitOutlineSprites.clear();
-    this.unitSelectionRings.clear();
-    this.unitGroundingShadows.clear();
-    this.unitBaseRings.clear();
+    
+    if (this.hexSize === null) {
+      console.warn('[HexGridScene] Cannot update units: hexSize not set');
+      return;
+    }
+
+    // Build set of alive unit IDs
+    const aliveUnitIds = new Set<string>();
     units.forEach((u) => {
       if (u.health > 0) {
-        this.drawUnit(u);
+        aliveUnitIds.add(u.id);
       }
+    });
+
+    // Remove units that are no longer alive
+    this.unitContainers.forEach((container, key) => {
+      const unitId = key.replace('unit-', '');
+      if (!aliveUnitIds.has(unitId)) {
+        this.destroyUnitVisual(unitId);
+        // Also clean up SFX tracking
+        this.lastMoveSfxKeyByUnit.delete(unitId);
+      }
+    });
+
+    // Update each alive unit
+    units.forEach((unit) => {
+      if (unit.health <= 0) return;
+
+      const key = `unit-${unit.id}`;
+      const container = this.unitContainers.get(key);
+
+      if (!container) {
+        // Unit doesn't exist - create it
+        this.createUnit(unit);
+      } else {
+        // Unit exists - check if display mode changed (land/ocean switching)
+        const desiredMode = this.getUnitDisplayMode(unit);
+        const currentMode = this.unitLastDisplayMode.get(unit.id);
+        
+        if (currentMode !== undefined && currentMode !== desiredMode) {
+          // Display mode changed - swap sprite
+          const oldSprite = this.unitSprite.get(unit.id);
+          if (oldSprite) {
+            oldSprite.destroy();
+          }
+          
+          // Get texture key for new display mode
+          const textureKey = getUnitTextureKey({
+            faction: unit.faction,
+            unitType: unit.type,
+            displayMode: desiredMode,
+          });
+          
+          // Get visual config
+          const visualConfig = getUnitVisualConfig(textureKey);
+          
+          // Compute scale (same as in createUnit)
+          const hexHeight = 2 * (this.hexSize || 25);
+          const targetHeight = 1.5 * hexHeight;
+          const sourceImage = this.textures.get(textureKey).getSourceImage();
+          const baseSpriteHeight = sourceImage.height || 30;
+          const scale = targetHeight / baseSpriteHeight;
+          
+          // Create new sprite
+          const newSprite = this.add.sprite(0, 0, textureKey);
+          newSprite.setOrigin(visualConfig.originX, visualConfig.originY);
+          newSprite.setScale(scale);
+          newSprite.setDepth(10);
+          
+          // Add sprite to container (above base ring, below selection outline if any)
+          // Find the base ring to insert after it
+          const baseRing = this.unitBaseRings.get(key);
+          if (baseRing && container.list.indexOf(baseRing) >= 0) {
+            // Insert after base ring
+            const baseRingIndex = container.list.indexOf(baseRing);
+            container.list.splice(baseRingIndex + 1, 0, newSprite);
+          } else {
+            // Fallback: add to end (will be above base ring)
+            container.add(newSprite);
+          }
+          
+          // Store new sprite and mode
+          this.unitSprite.set(unit.id, newSprite);
+          this.unitLastDisplayMode.set(unit.id, desiredMode);
+        }
+        
+        // Check if position changed
+        const { x: newX, y: newY } = this.axialToPixel(unit.coord.q, unit.coord.r);
+        const nextHex = `${unit.coord.q},${unit.coord.r}`;
+        const prevHex = this.unitLastHex.get(unit.id);
+
+        if (prevHex !== nextHex) {
+          // Position changed - start tween
+          // Stop any existing tween and ensure it's deleted
+          const existing = this.unitTweens.get(unit.id);
+          if (existing) {
+            existing.stop();
+            this.unitTweens.delete(unit.id);
+          }
+
+          // SFX is now handled by onUnitMoved() called from App.tsx after move succeeds
+          // Do NOT play SFX here - it would trigger on every updateUnits call
+
+          const duration = 350; // Short duration for smooth glide
+          const tween = this.tweens.add({
+            targets: container,
+            x: newX,
+            y: newY,
+            duration,
+            ease: 'Sine.easeInOut',
+            onComplete: () => {
+              // Ensure final position is exact
+              container.x = newX;
+              container.y = newY;
+              this.unitTweens.delete(unit.id);
+            },
+          });
+          this.unitTweens.set(unit.id, tween);
+          // Set immediately to prevent retrigger loops
+          this.unitLastHex.set(unit.id, nextHex);
+        } else {
+          // Same hex - ensure position matches (no tween)
+          // BUT: don't snap if a tween is currently active (would cancel the glide)
+          const isTweening = this.unitTweens.has(unit.id);
+          const debugGlide = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugGlide');
+          
+          if (!isTweening) {
+            container.x = newX;
+            container.y = newY;
+          } else if (debugGlide) {
+            console.log('[GLIDE] skip snap; tween active for', unit.id);
+          }
+        }
+      }
+
+      // Always refresh selection visual
+      this.refreshUnitSelectionVisual(unit);
     });
   }
 
@@ -3464,10 +4011,14 @@ export class HexGridScene extends Scene {
   }
 
   public updateTiles(tiles: Tile[]): void {
-    // Filter out non-playable tiles (border tiles, etc.)
+    // Filter out non-playable tiles (border tiles, etc.) for rendering
     this.tiles = tiles.filter(t => t.isPlayable !== false);
-    // Rebuild fast lookup map for playable tiles only
-    this.tileByKey = new Map(this.tiles.map(t => [`${t.coord.q},${t.coord.r}`, t]));
+    // Rebuild lookup maps: ALL tiles (for terrain/display) and PLAYABLE tiles (for interactivity)
+    const keyForTile = (t: Tile) => `${t.coord.q},${t.coord.r}`;
+    this.tileByKeyAll = new Map(tiles.map(t => [keyForTile(t), t]));
+    this.tileByKeyPlayable = new Map(tiles.filter(t => t.isPlayable !== false).map(t => [keyForTile(t), t]));
+    // Keep tileByKey as alias for playable (for backward compatibility with click handlers)
+    this.tileByKey = this.tileByKeyPlayable;
     // Redraw tiles
     this.hexGraphics.forEach((g) => g.destroy());
     this.cityLabels.forEach((l) => l.destroy());
