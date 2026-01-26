@@ -1,15 +1,35 @@
 import React from 'react';
-import { Faction } from '../game/gameState';
+import { Faction, GameState } from '../game/gameState';
 
 interface GameOverlayProps {
   turn: number;
   currentPlayer: Faction;
   isPlayerTurn: boolean;
   onEndTurn: () => void;
+  gameState: GameState;
+  playerFaction: Faction;
 }
 
-export const GameOverlay: React.FC<GameOverlayProps> = ({ turn, currentPlayer, isPlayerTurn, onEndTurn }) => {
+export const GameOverlay: React.FC<GameOverlayProps> = ({ 
+  turn, 
+  currentPlayer, 
+  isPlayerTurn, 
+  onEndTurn,
+  gameState,
+  playerFaction,
+}) => {
   const playerName = currentPlayer === 'usa' ? '🇺🇸 USA' : '🇩🇰 Denmark';
+  const MAX_TURNS = 40;
+  const CAPTURE_PCT = 0.75;
+  
+  // Get Greenland control stats
+  const greenlandControl = gameState.getGreenlandControl('usa');
+  const controlPct = Math.round(greenlandControl.pct * 100);
+  
+  // Determine objective text based on player faction
+  const objectiveText = playerFaction === 'usa' 
+    ? `Reach ${Math.round(CAPTURE_PCT * 100)}% by Turn ${MAX_TURNS}`
+    : `Keep USA below ${Math.round(CAPTURE_PCT * 100)}% until Turn ${MAX_TURNS}`;
   
   return (
     <div
@@ -26,7 +46,13 @@ export const GameOverlay: React.FC<GameOverlayProps> = ({ turn, currentPlayer, i
       }}
     >
       <div style={{ marginBottom: '10px', fontSize: '18px' }}>
-        Turn: {turn} - {playerName}
+        Turn: {turn}/{MAX_TURNS} - {playerName}
+      </div>
+      <div style={{ marginBottom: '10px', fontSize: '14px' }}>
+        Greenland control: {controlPct}% ({greenlandControl.owned}/{greenlandControl.total})
+      </div>
+      <div style={{ marginBottom: '10px', fontSize: '12px', color: '#95a5a6' }}>
+        {objectiveText}
       </div>
       {isPlayerTurn ? (
         <button

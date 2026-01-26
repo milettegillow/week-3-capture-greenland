@@ -11,6 +11,7 @@ import { Tile } from './game/gameState';
 import { MapEditor } from './ui/MapEditor';
 import { MapCalibration } from './ui/MapCalibration';
 import mapRoomBg from './assets/start/map-room-bg.webp';
+import './ui/StartScreen.css';
 
 function App() {
   const phaserRef = useRef<HTMLDivElement>(null);
@@ -220,8 +221,8 @@ function App() {
     scene.syncTerritoryHighlights(allTiles, (coord: { q: number; r: number }) => gameState.getTileOwner(coord));
 
     // Check win condition
-    const winCondition = gameState.checkWinCondition();
-    if (winCondition && winCondition.winner) {
+    const winCondition = gameState.getGameOver();
+    if (winCondition) {
       setGameOver({ winner: winCondition.winner, reason: winCondition.reason });
     }
   };
@@ -573,11 +574,11 @@ function App() {
       // Execute local defenders turn (hostile to US)
       return gameState.executeLocalDefendersTurn();
     }).then(() => {
-      updateDisplay();
+        updateDisplay();
       // End AI turn - this switches back to player's turn
-      gameState.endTurn();
-      setTurn(gameState.getCurrentTurn());
-      updateDisplay();
+        gameState.endTurn();
+        setTurn(gameState.getCurrentTurn());
+        updateDisplay();
     });
   };
 
@@ -725,15 +726,8 @@ function App() {
         }}
       />
       <div style={{ position: 'relative', zIndex: 2 }}>
-      <h1
-        style={{
-          textAlign: 'center',
-          margin: '10px 0',
-          fontFamily: 'Arial, sans-serif',
-          color: '#ecf0f1',
-        }}
-      >
-        CAPTURE GREENLAND
+      <h1 className="main-heading">
+        Make Greenland Great Again
       </h1>
       {isEditorMode && <MapEditor gameState={gameStateRef.current} onExport={handleExportMap} />}
       <div
@@ -927,6 +921,8 @@ function App() {
             currentPlayer={gameStateRef.current.getCurrentPlayer()} 
             isPlayerTurn={gameStateRef.current.isPlayerTurn()}
             onEndTurn={handleEndTurn} 
+            gameState={gameStateRef.current}
+            playerFaction={gameStateRef.current.getSettings()?.faction || 'usa'} 
           />
           {gameOver && (
             <div
