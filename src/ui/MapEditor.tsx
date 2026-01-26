@@ -6,10 +6,10 @@ interface MapEditorProps {
   onExport: () => void;
 }
 
-const TERRAIN_CYCLE: TileType[] = ['ocean', 'land', 'denmarkHome', 'usaHome', 'flightPath'];
-const COUNTRY_CYCLE: (Faction | null)[] = [null, 'denmark', 'usa'];
+const _TERRAIN_CYCLE: TileType[] = ['ocean', 'land', 'denmarkHome', 'usaHome', 'flightPath'];
+const _COUNTRY_CYCLE: (Faction | null)[] = [null, 'denmark', 'usa'];
 
-export const MapEditor: React.FC<MapEditorProps> = ({ gameState, onExport }) => {
+export const MapEditor: React.FC<MapEditorProps> = ({ gameState: _gameState, onExport }) => {
   return (
     <div
       style={{

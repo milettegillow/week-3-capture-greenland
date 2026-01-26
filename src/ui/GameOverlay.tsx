@@ -1,5 +1,5 @@
 import React from 'react';
-import { Faction, GameState, CombatEvent } from '../game/gameState';
+import { Faction, GameState } from '../game/gameState';
 
 interface GameOverlayProps {
   turn: number;
@@ -34,7 +34,7 @@ export const GameOverlay: React.FC<GameOverlayProps> = ({
   // TASK 5: Check if combat log should be shown
   const showCombatLog = typeof window !== 'undefined' && (
     new URLSearchParams(window.location.search).get('debugCombat') === '1' ||
-    process.env.NODE_ENV === 'development'
+    import.meta.env.DEV
   );
   
   // Get combat events from gameState (last 10, newest first)

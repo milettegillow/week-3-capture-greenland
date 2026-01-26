@@ -93,10 +93,10 @@ export class HexGridScene extends Scene {
   private isDraggingCamera: boolean = false; // Track manual camera drag
   private isPanningCandidate: boolean = false; // Track if pointerdown might become a pan
   private panStartScreen: { x: number; y: number } | null = null; // Screen position where pan started
-  private panStartWorld: { x: number; y: number } | null = null; // World position where pan started
+  private _panStartWorld: { x: number; y: number } | null = null; // World position where pan started
   private lastPointerScreen: { x: number; y: number } | null = null; // Last pointer screen position for delta calculation
   private wasDraggingCamera: boolean = false; // Track if we were dragging during this pointer session (to suppress clicks)
-  private spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key (kept for backward compatibility, but not required)
+  private _spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key (kept for backward compatibility, but not required)
   
   // TASK 6: Combat visual effects
   private combatFxGraphics?: Phaser.GameObjects.Graphics;
@@ -1081,8 +1081,8 @@ export class HexGridScene extends Scene {
     // TODO: Re-enable topOnly ONLY after we identify what was swallowing clicks
     this.input.setTopOnly(false);
     
-    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
-    if (DEBUG_INPUT) {
+    const _DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+    if (_DEBUG_INPUT) {
       console.log('[HexGridScene] DEBUG_INPUT enabled - setTopOnly(false) to allow tile clicks');
       // Log all pointerdown events at the scene level
       this.input.on('pointerdown', (pointer: Phaser.Input.Pointer, currentlyOver: Phaser.GameObjects.GameObject[]) => {
@@ -1113,13 +1113,13 @@ export class HexGridScene extends Scene {
       }
       
       // Reset wasDraggingCamera after a short delay to allow click handlers to check it
-      const wasDragging = this.wasDraggingCamera;
+      const _wasDragging = this.wasDraggingCamera;
       this.isDraggingRegion = false;
       this.lastPaintedHexKey = null;
       this.isDraggingCamera = false;
       this.isPanningCandidate = false;
       this.panStartScreen = null;
-      this.panStartWorld = null;
+      this._panStartWorld = null;
       this.lastPointerScreen = null;
       
       // Reset wasDraggingCamera after handlers have had a chance to check it
@@ -1133,7 +1133,7 @@ export class HexGridScene extends Scene {
     this.input.on('pointerup', onPointerUp);
     
     // Setup Space key for pan modifier (kept for backward compatibility, but not required)
-    this.spaceKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE) || null;
+    this._spaceKey = this.input.keyboard?.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE) || null;
     
     // Setup manual camera controls (drag and zoom)
     this.setupCameraControls();
@@ -1190,7 +1190,7 @@ export class HexGridScene extends Scene {
         this.wasDraggingCamera = true;
         this.userHasMovedCamera = true;
         this.panStartScreen = { x: pointer.x, y: pointer.y };
-        this.panStartWorld = { x: pointer.worldX, y: pointer.worldY };
+        this._panStartWorld = { x: pointer.worldX, y: pointer.worldY };
         this.lastPointerScreen = { x: pointer.x, y: pointer.y };
         
         // Cancel cinematic if user manually drags
@@ -1217,7 +1217,7 @@ export class HexGridScene extends Scene {
         this.isPanningCandidate = true;
         this.wasDraggingCamera = false; // Reset flag
         this.panStartScreen = { x: pointer.x, y: pointer.y };
-        this.panStartWorld = { x: pointer.worldX, y: pointer.worldY };
+        this._panStartWorld = { x: pointer.worldX, y: pointer.worldY };
         this.lastPointerScreen = { x: pointer.x, y: pointer.y };
       }
     };
@@ -1293,7 +1293,7 @@ export class HexGridScene extends Scene {
     }
 
     // DEBUG flag (shared across methods)
-    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+    const _DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
 
     // UNIFIED CLICK PIPELINE: Single handler routes all clicks (units and tiles) based on hex coordinates
     console.log('[HexGridScene] setupTileInput: registering unified click handler', {
@@ -1366,12 +1366,12 @@ export class HexGridScene extends Scene {
           q, 
           r, 
           key, 
-          hasTile: !!tile, 
-          tile: tile ? {
-            terrain: tile.type,
-            ownerFaction: tile.owner,
-            region: tile.region,
-            isPlayable: tile.isPlayable !== false,
+          hasTile: !!tileAll, 
+          tile: tileAll ? {
+            terrain: tileAll.type,
+            ownerFaction: tileAll.owner,
+            region: tileAll.region,
+            isPlayable: tileAll.isPlayable !== false,
           } : null
         });
         
@@ -1825,8 +1825,8 @@ export class HexGridScene extends Scene {
     console.log(`[HexGridScene] redraw() complete: ${objectCount} GameObjects in ${redrawTotalTime.toFixed(2)}ms`);
     
     // DEBUG: Log interactive objects after redraw
-    const DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
-    if (DEBUG_INPUT) {
+    const _DEBUG_INPUT = new URLSearchParams(window.location.search).get('debugInput') === '1';
+    if (_DEBUG_INPUT) {
       // List all interactive objects sorted by depth
       const interactiveObjects: Array<{ obj: any; depth: number; name: string; type: string }> = [];
       this.children.list.forEach((child: any) => {
@@ -2535,10 +2535,8 @@ export class HexGridScene extends Scene {
     let ringColor = 0x3498db; // Default blue
     if (unit.faction === 'denmark') {
       ringColor = 0xe74c3c; // Red for Denmark
-    } else if (unit.faction === 'greenland') {
-      ringColor = 0x27ae60; // Green for Greenland
-    } else if (unit.faction.startsWith('locals-')) {
-      ringColor = 0xf39c12; // Orange for local defenders
+    } else {
+      ringColor = 0x3498db; // Blue for USA
     }
     baseRing.lineStyle(1, ringColor, ringOpacity);
     baseRing.strokeEllipse(0, baseY, baseWidth, baseHeight);
@@ -2612,7 +2610,7 @@ export class HexGridScene extends Scene {
     
     // Unit click handler on zone (only interactive element)
     // UNIFIED PIPELINE: Emit unit-clicked but do NOT stop propagation - let global handler decide
-    zone.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+    zone.on('pointerdown', (_pointer: Phaser.Input.Pointer) => {
       // Suppress unit click if we were dragging camera
       if (this.wasDraggingCamera || this.isDraggingCamera) {
         console.log('[HexGridScene] UNIT ZONE click suppressed (was dragging camera)', unit.id);
@@ -2663,9 +2661,7 @@ export class HexGridScene extends Scene {
     // Determine ring color based on faction
     const ringColor =
       unit.faction === 'denmark' ? 0xe74c3c :
-      unit.faction === 'greenland' ? 0x27ae60 :
-      unit.faction.startsWith('locals-') ? 0xf39c12 :
-      0x3498db;
+      0x3498db; // USA
 
     baseRing.clear();
     baseRing.lineStyle(1, ringColor, ringOpacity);
@@ -2697,7 +2693,7 @@ export class HexGridScene extends Scene {
    * - If destination terrain is land AND region is greenland → play sfx-move-land-greenland
    * - If destination terrain is land AND region is NOT greenland → play sfx-move-land-world
    */
-  public onUnitMoved(unitId: string, destCoord: HexCoord): void {
+  public onUnitMoved(_unitId: string, destCoord: HexCoord): void {
     const destKey = `${destCoord.q},${destCoord.r}`;
     // Use tileByKeyAll for terrain detection (includes all tiles, not just playable)
     const tile = this.tileByKeyAll.get(destKey);
@@ -2722,47 +2718,47 @@ export class HexGridScene extends Scene {
    * Play movement SFX if conditions are met (land tile, not Greenland)
    * @deprecated Use onUnitMoved instead
    */
-  private maybePlayMoveSfx(unitId: string, destTile: Tile | undefined, destKey: string): void {
+  private _maybePlayMoveSfx(_unitId: string, _destTile: Tile | undefined, _destKey: string): void {
     const debugSfx = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSfx');
     
-    if (!destTile) {
+    if (!_destTile) {
       if (debugSfx) {
-        console.log('[SFX]', { unitId, destKey, tileType: undefined, region: undefined, played: false, reason: 'no tile' });
+        console.log('[SFX]', { unitId: _unitId, destKey: _destKey, tileType: undefined, region: undefined, played: false, reason: 'no tile' });
       }
       return;
     }
 
-    const isOcean = destTile.type === 'ocean';
-    const region = (destTile.region ?? '').toLowerCase();
+    const isOcean = _destTile.type === 'ocean';
+    const region = (_destTile.region ?? '').toLowerCase();
     const isGreenland = region === 'greenland';
 
     // For now we ONLY play world-land
     if (isOcean) {
       if (debugSfx) {
-        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'ocean' });
+        console.log('[SFX]', { unitId: _unitId, destKey: _destKey, tileType: _destTile.type, region: _destTile.region, played: false, reason: 'ocean' });
       }
       return;
     }
     if (isGreenland) {
       if (debugSfx) {
-        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'greenland' });
+        console.log('[SFX]', { unitId: _unitId, destKey: _destKey, tileType: _destTile.type, region: _destTile.region, played: false, reason: 'greenland' });
       }
       return;
     }
 
     // Dedupe so repeated update passes don't replay
-    const last = this.lastMoveSfxKeyByUnit.get(unitId);
-    const sig = `world-land@${destKey}`;
+    const last = this.lastMoveSfxKeyByUnit.get(_unitId);
+    const sig = `world-land@${_destKey}`;
     if (last === sig) {
       if (debugSfx) {
-        console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: false, reason: 'duplicate' });
+        console.log('[SFX]', { unitId: _unitId, destKey: _destKey, tileType: _destTile.type, region: _destTile.region, played: false, reason: 'duplicate' });
       }
       return;
     }
-    this.lastMoveSfxKeyByUnit.set(unitId, sig);
+    this.lastMoveSfxKeyByUnit.set(_unitId, sig);
 
     if (debugSfx) {
-      console.log('[SFX]', { unitId, destKey, tileType: destTile.type, region: destTile.region, played: true });
+      console.log('[SFX]', { unitId: _unitId, destKey: _destKey, tileType: _destTile.type, region: _destTile.region, played: true });
     }
 
     this.sound.play('sfx-move-land-world', { volume: 0.4 });
@@ -2822,7 +2818,7 @@ export class HexGridScene extends Scene {
     
     // Draw unit background
     const bg = this.add.graphics();
-    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : unit.faction === 'greenland' ? 0x27ae60 : 0x3498db, 0.9);
+    bg.fillStyle(unit.faction === 'denmark' ? 0xe74c3c : 0x3498db, 0.9);
     bg.fillRoundedRect(-baseWidth / 2, -baseHeight / 2, baseWidth, baseHeight, 4);
     if (this.selectedUnitId === unit.id) {
       bg.lineStyle(3, 0xff0000, 1);
@@ -3247,7 +3243,7 @@ export class HexGridScene extends Scene {
   /**
    * Draw hover outline for terrain debug mode.
    */
-  private drawHoverDebugOutline(x: number, y: number): void {
+  private _drawHoverDebugOutline(_x: number, _y: number): void {
     if (this.hexSize === null) return;
 
     // Create or reuse hover graphics
@@ -3260,7 +3256,7 @@ export class HexGridScene extends Scene {
     this.hoverDebugGfx.clear();
     this.hoverDebugGfx.lineStyle(4, 0xffffff, 1); // Thick white outline
 
-    const points = this.getHexPoints(x, y);
+    const points = this.getHexPoints(_x, _y);
     this.hoverDebugGfx.beginPath();
     this.hoverDebugGfx.moveTo(points[0].x, points[0].y);
     for (let i = 1; i < points.length; i++) {
@@ -3350,7 +3346,7 @@ export class HexGridScene extends Scene {
     if (this.hexSize === null || this.tiles.length === 0) return;
     
     // Find origin hex if it exists
-    const originHex = this.tiles.find(t => t.coord.q === 0 && t.coord.r === 0);
+    const _originHex = this.tiles.find(t => t.coord.q === 0 && t.coord.r === 0);
     const firstTile = this.tiles[0];
     const secondTile = this.tiles.length > 1 ? this.tiles[1] : null;
     
@@ -3541,7 +3537,7 @@ export class HexGridScene extends Scene {
     }, 'computedZoom', zoom);
   }
 
-  private fitCameraToMap(): void {
+  private _fitCameraToMap(): void {
     // Legacy function - now redirects to overlay-based fitting if overlay exists
     if (this.mapOverlayImage) {
       this.fitCameraToOverlay();
@@ -3883,7 +3879,7 @@ export class HexGridScene extends Scene {
     });
 
     // Remove units that are no longer alive
-    this.unitContainers.forEach((container, key) => {
+    this.unitContainers.forEach((_container, key) => {
       const unitId = key.replace('unit-', '');
       if (!aliveUnitIds.has(unitId)) {
         this.destroyUnitVisual(unitId);

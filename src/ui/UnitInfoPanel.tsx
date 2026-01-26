@@ -1,5 +1,5 @@
 import React from 'react';
-import { Unit, Faction, GameState } from '../game/gameState';
+import { Unit, GameState } from '../game/gameState';
 
 interface UnitInfoPanelProps {
   selectedUnit: Unit | null;

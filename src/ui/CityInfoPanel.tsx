@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tile, Faction, GameState, UnitType } from '../game/gameState';
+import { Tile, GameState, UnitType } from '../game/gameState';
 
 interface CityInfoPanelProps {
   selectedCity: Tile | null;
