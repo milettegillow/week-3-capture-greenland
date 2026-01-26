@@ -60,11 +60,9 @@ export const UnitInfoPanel: React.FC<UnitInfoPanelProps> = ({ selectedUnit, game
       <div style={{ fontSize: '12px', marginBottom: '5px' }}>
         Moves: {selectedUnit.movementPoints} / {selectedUnit.maxMovementPoints}
       </div>
-      {selectedUnit.type === 'army' && (
-        <div style={{ fontSize: '12px', marginBottom: '5px' }}>
-          Health: {selectedUnit.health} / {selectedUnit.maxHealth}
-        </div>
-      )}
+      <div style={{ fontSize: '12px', marginBottom: '5px' }}>
+        Health: {selectedUnit.health} / {selectedUnit.maxHealth}
+      </div>
       {selectedUnit.type === 'settler' && (
         <button
           onClick={(e) => {

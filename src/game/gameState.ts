@@ -4,8 +4,8 @@ export interface HexCoord {
 }
 
 export type TileType = 'ocean' | 'land' | 'denmarkHome' | 'usaHome' | 'flightPath' | 'city';
-export type Faction = 'denmark' | 'usa' | 'greenland' | 'locals-ca' | 'locals-eu' | 'locals-mx' | 'locals-na';
-export type UnitType = 'army' | 'settler' | 'greenland_defender' | 'local_defender';
+export type Faction = 'denmark' | 'usa';
+export type UnitType = 'army' | 'settler';
 
 export interface Tile {
   coord: HexCoord;
@@ -45,13 +45,29 @@ export interface Settlement {
   health: number; // Settlement health/strength (Civ6-like)
   maxHealth: number; // Maximum health
   garrisonUnitId?: string; // ID of garrisoned army unit
-  defendersSpawnedTotal?: number; // Total Greenland defenders spawned from this settlement
+  // TASK A: defendersSpawnedTotal removed (defenders permanently disabled)
   lastProducedUnitType?: 'settler' | 'army'; // Last unit type produced (for alternating production)
 }
 
 export type GameStateProgressCallback = (message: string) => void;
 export type GameStateReadyCallback = () => void;
 export type GameStateErrorCallback = (error: Error) => void;
+
+// Combat event types for logging
+export type CombatEventType = 'UNIT_COMBAT' | 'SETTLEMENT_ATTACK' | 'SETTLEMENT_CAPTURED' | 'UNIT_DIED' | 'SETTLEMENT_DESTROYED';
+
+export interface CombatEvent {
+  id: string;
+  type: CombatEventType;
+  turn: number;
+  timestamp: number;
+  attackerCoord: { q: number; r: number };
+  defenderCoord?: { q: number; r: number };
+  attacker?: { id: string; faction: Faction; unitType: UnitType; hpBefore: number; hpAfter: number };
+  defender?: { id: string; faction: Faction; unitType: UnitType; hpBefore: number; hpAfter: number };
+  settlement?: { id: string; ownerBefore?: Faction; ownerAfter?: Faction; hpBefore?: number; hpAfter?: number };
+  message: string;
+}
 
 /**
  * Binary heap priority queue for Dijkstra
@@ -140,6 +156,11 @@ export class GameState {
   // TASK A: Cache for Greenland coast distance (recompute only when map loads)
   private greenlandCoastDistance: Map<string, number> | null = null; // Key: "q,r", value: distance to coast (0 = coast, 1 = one step inland, etc.)
   
+  // Combat event log (capped at last 50 events)
+  private combatEvents: CombatEvent[] = [];
+  private combatEventsThisTurn: CombatEvent[] = [];
+  private static readonly MAX_COMBAT_EVENTS = 50;
+  
   // Performance constants
   private static readonly AI_MAX_EXPANSIONS = 3000; // Max nodes to expand in Dijkstra
   
@@ -179,8 +200,7 @@ export class GameState {
   }
   
   // Greenland defender spawning constants
-  private static readonly GREENLAND_DEFENDER_REINFORCE_CHANCE = 0.25; // 25% chance per US turn
-  private static readonly GREENLAND_DEFENDER_MAX_PER_SETTLEMENT = 5; // Max defenders per settlement
+  // TASK A: Defender constants removed (defenders permanently disabled)
   
   // AI decision constants (tunable weights)
   private static readonly AI_ATTACK_KILL_BONUS = 1000; // Huge bonus for killing a unit
@@ -213,11 +233,11 @@ export class GameState {
       this.debugNoDefenders = params.has('noDefenders');
       this.debugNoGreenlandDefenders = params.has('noGreenlandDefenders') || this.debugNoDefenders;
       
-      if (this.debugNoGreenlandDefenders) {
-        console.log('[DEBUG] noGreenlandDefenders enabled');
-      }
+      // Log once (prioritize noDefenders message)
       if (this.debugNoDefenders) {
-        console.log('[DEBUG] noDefenders enabled (disables all defenders)');
+        console.log('[DEBUG] noDefenders=1 enabled');
+      } else if (this.debugNoGreenlandDefenders) {
+        console.log('[DEBUG] noGreenlandDefenders=1 enabled');
       }
     }
     
@@ -289,22 +309,7 @@ export class GameState {
       return; // No debug flags enabled
     }
     
-    const before = this.units.length;
-    
-    // Remove Greenland defenders if flag is enabled
-    if (this.debugNoGreenlandDefenders) {
-      this.units = this.units.filter(u => u.type !== 'greenland_defender' && u.faction !== 'greenland');
-    }
-    
-    // Remove local defenders if noDefenders flag is enabled
-    if (this.debugNoDefenders) {
-      this.units = this.units.filter(u => !(u.type === 'local_defender' || u.faction.startsWith('locals-')));
-    }
-    
-    const removed = before - this.units.length;
-    if (removed > 0) {
-      console.log(`[DEBUG] removed ${removed} greenland_defender units on init (before: ${before}, after: ${this.units.length})`);
-    }
+    // TASK A: All defenders already removed above (permanent removal)
   }
 
   getSettings(): GameSettings | null {
@@ -463,6 +468,20 @@ export class GameState {
       if (shouldAttemptMove) {
         console.log('[GameState] selectHex: calling moveUnit');
         // Call moveUnit with ignoreReachability flag if freeMove is enabled
+        // TASK 4: Check for attack intent (enemy unit at target, adjacent)
+        const enemyUnitsAtTarget = this.getUnitsAt(hex).filter(
+          (u) => this.selectedUnit && this.isHostile(this.selectedUnit.faction, u.faction)
+        );
+        const isAdjacent = this.selectedUnit && this.hexDistance(this.selectedUnit.coord, hex) === 1;
+        
+        if (enemyUnitsAtTarget.length > 0 && this.selectedUnit.type === 'army' && isAdjacent) {
+          // TASK 4: Treat as explicit attack action
+          console.log(`[GameState] selectHex: ATTACK ACTION - ${this.selectedUnit.faction} ${this.selectedUnit.type} attacking ${enemyUnitsAtTarget[0].faction} ${enemyUnitsAtTarget[0].type} at (${hex.q},${hex.r})`);
+          this.performUnitAttack(this.selectedUnit.id, enemyUnitsAtTarget[0].id);
+          // Note: updateDisplay() will be called by App.tsx after selectHex returns
+          return;
+        }
+        
         const moved = this.moveUnit(this.selectedUnit, hex, { ignoreReachability: freeMove });
         
         if (moved) {
@@ -564,6 +583,22 @@ export class GameState {
   }
 
   /**
+   * TASK B: Check if two factions are hostile (USA vs Denmark only)
+   */
+  private isHostile(aFaction: Faction, bFaction: Faction): boolean {
+    return (aFaction === 'usa' && bFaction === 'denmark') || 
+           (aFaction === 'denmark' && bFaction === 'usa');
+  }
+
+  /**
+   * TASK D: Count defenders for validation/debugging
+   */
+  // TASK A: countDefenders removed (defenders permanently disabled)
+  private countDefenders(): { greenland: number; local: number } {
+    return { greenland: 0, local: 0 };
+  }
+
+  /**
    * Get Greenland control statistics for a faction
    */
   getGreenlandControl(faction: Faction): { total: number; owned: number; pct: number } {
@@ -638,6 +673,41 @@ export class GameState {
 
   getUnits(): Unit[] {
     return this.units;
+  }
+
+  /**
+   * Get combat events (last 20 overall)
+   */
+  getCombatEvents(): CombatEvent[] {
+    return this.combatEvents.slice(-20);
+  }
+
+  /**
+   * Consume and return combat events from this turn (clears the per-turn list)
+   */
+  consumeCombatEventsThisTurn(): CombatEvent[] {
+    const events = [...this.combatEventsThisTurn];
+    this.combatEventsThisTurn = [];
+    return events;
+  }
+
+  /**
+   * Push a combat event to the log
+   */
+  private pushCombatEvent(e: Omit<CombatEvent, 'id' | 'timestamp'>): void {
+    const event: CombatEvent = {
+      ...e,
+      id: `combat-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      timestamp: Date.now(),
+    };
+    
+    this.combatEvents.push(event);
+    this.combatEventsThisTurn.push(event);
+    
+    // Cap at MAX_COMBAT_EVENTS
+    if (this.combatEvents.length > GameState.MAX_COMBAT_EVENTS) {
+      this.combatEvents.shift();
+    }
   }
 
   getUnitsAt(coord: HexCoord): Unit[] {
@@ -1158,37 +1228,125 @@ export class GameState {
 
     // Settlers cannot attack
     if (enemyUnits.length > 0 && unit.type === 'army') {
-      // Combat - both units lose 1 health
+      // Enhanced combat with faction-based damage
       const enemy = enemyUnits[0];
-      unit.health -= 1;
-      enemy.health -= 1;
-
-      if (unit.health <= 0) {
-        this.units = this.units.filter((u) => u.id !== unit.id);
-        this.selectedUnit = null;
-        console.log('[GameState] moveUnit: FAIL - unit died in combat');
-        return false;
+      
+      // Record HP before combat
+      const attackerHpBefore = unit.health;
+      const defenderHpBefore = enemy.health;
+      const fromCoord = { ...unit.coord };
+      
+      // Faction-based damage: USA stronger (4 damage), Denmark (3 damage)
+      const attackerDamage = unit.faction === 'usa' ? 4 : 3;
+      const counterDamage = 2; // Counterattack is always 2
+      
+      // Apply damage
+      enemy.health -= attackerDamage;
+      unit.health -= counterDamage;
+      
+      // Record HP after combat
+      const attackerHpAfter = unit.health;
+      const defenderHpAfter = enemy.health;
+      
+      // Determine who died
+      const attackerDied = attackerHpAfter <= 0;
+      const defenderDied = defenderHpAfter <= 0;
+      
+      // Push UNIT_COMBAT event first (before deaths)
+      const factionEmoji = unit.faction === 'usa' ? '🇺🇸' : '🇩🇰';
+      const enemyEmoji = enemy.faction === 'usa' ? '🇺🇸' : '🇩🇰';
+      const unitTypeName = unit.type === 'army' ? 'Army' : 'Settler';
+      const enemyTypeName = enemy.type === 'army' ? 'Army' : 'Settler';
+      
+      this.pushCombatEvent({
+        type: 'UNIT_COMBAT',
+        turn: this.turn,
+        attackerCoord: fromCoord,
+        defenderCoord: target,
+        attacker: {
+          id: unit.id,
+          faction: unit.faction,
+          unitType: unit.type,
+          hpBefore: attackerHpBefore,
+          hpAfter: attackerHpAfter,
+        },
+        defender: {
+          id: enemy.id,
+          faction: enemy.faction,
+          unitType: enemy.type,
+          hpBefore: defenderHpBefore,
+          hpAfter: defenderHpAfter,
+        },
+        message: `${factionEmoji} ${unitTypeName} hit ${enemyEmoji} ${enemyTypeName} for ${attackerDamage} (counter ${counterDamage})`,
+      });
+      
+      // Push UNIT_DIED events for deaths (BEFORE removing from arrays)
+      if (attackerDied) {
+        this.pushCombatEvent({
+          type: 'UNIT_DIED',
+          turn: this.turn,
+          attackerCoord: fromCoord,
+          attacker: {
+            id: unit.id,
+            faction: unit.faction,
+            unitType: unit.type,
+            hpBefore: attackerHpBefore,
+            hpAfter: attackerHpAfter,
+          },
+          message: `${factionEmoji} ${unitTypeName} died at (${fromCoord.q},${fromCoord.r})`,
+        });
       }
-
-      if (enemy.health <= 0) {
+      
+      if (defenderDied) {
+        this.pushCombatEvent({
+          type: 'UNIT_DIED',
+          turn: this.turn,
+          attackerCoord: target,
+          attacker: {
+            id: enemy.id,
+            faction: enemy.faction,
+            unitType: enemy.type,
+            hpBefore: defenderHpBefore,
+            hpAfter: defenderHpAfter,
+          },
+          message: `${enemyEmoji} ${enemyTypeName} died at (${target.q},${target.r})`,
+        });
+      }
+      
+      // Remove dead units AFTER pushing events
+      if (attackerDied) {
+        this.units = this.units.filter((u) => u.id !== unit.id);
+        if (this.selectedUnit?.id === unit.id) {
+          this.selectedUnit = null;
+        }
+      }
+      
+      if (defenderDied) {
         this.units = this.units.filter((u) => u.id !== enemy.id);
       }
-
-      // If enemy defeated, unit can move to target
-      if (enemy.health <= 0) {
+      
+      // Only allow move if defender died and attacker survived
+      if (defenderDied && !attackerDied) {
+        // Find the surviving unit (it may have been removed from array if attackerDied)
+        const survivingUnit = this.units.find((u) => u.id === unit.id);
+        if (!survivingUnit) {
+          console.log('[GameState] moveUnit: attacker not found after combat (should not happen)');
+          return false;
+        }
+        
         // Movement cost already calculated above
-        unit.movementPoints = Math.max(0, unit.movementPoints - movementCost);
+        survivingUnit.movementPoints = Math.max(0, survivingUnit.movementPoints - movementCost);
         // Float safety clamp: round to 3 decimal places to avoid precision bugs
-        unit.movementPoints = Math.max(0, Math.round(unit.movementPoints * 1000) / 1000);
+        survivingUnit.movementPoints = Math.max(0, Math.round(survivingUnit.movementPoints * 1000) / 1000);
         // Clamp to 0 if slightly negative due to float error
-        if (unit.movementPoints < 0) unit.movementPoints = 0;
+        if (survivingUnit.movementPoints < 0) survivingUnit.movementPoints = 0;
         
         // EMBARK: If moving from land to ocean, force movementPoints to 0 (ends turn)
         if (!fromIsOcean && toIsOcean) {
           if (debugMove) {
             console.log(`[GameState] moveUnit: EMBARK land->ocean: forcing movementPoints=0 (turn ends)`);
           }
-          unit.movementPoints = 0;
+          survivingUnit.movementPoints = 0;
         }
         
         // DISEMBARK: If moving from ocean to land, force movementPoints to 0 (ends turn)
@@ -1196,21 +1354,21 @@ export class GameState {
           if (debugMove) {
             console.log(`[GameState] moveUnit: DISEMBARK ocean->land: forcing movementPoints=0 (turn ends)`);
           }
-          unit.movementPoints = 0;
+          survivingUnit.movementPoints = 0;
         }
         
-        unit.coord = target;
+        survivingUnit.coord = target;
         
         // Check if there's a settlement here to capture
         if (targetTile && targetTile.type === 'city') {
-          this.captureSettlement(target, unit.faction);
+          this.captureSettlement(target, survivingUnit.faction);
         }
         
         // Check if unit actually moved
-        const moved = unit.coord.q !== fromCoord.q || unit.coord.r !== fromCoord.r;
+        const moved = survivingUnit.coord.q !== fromCoord.q || survivingUnit.coord.r !== fromCoord.r;
         if (moved) {
           if (debugMove) {
-            console.log(`[GameState] moveUnit: SUCCESS (combat) - unit=${unit.id}, tile=${currentTile?.type || 'unknown'}->${targetTile.type}, stepsUsed=${stepsUsed}, movementPoints=${movementPointsBefore}->${unit.movementPoints}, cost=${movementCost}`);
+            console.log(`[GameState] moveUnit: SUCCESS (combat) - unit=${survivingUnit.id}, tile=${currentTile?.type || 'unknown'}->${targetTile.type}, stepsUsed=${stepsUsed}, movementPoints=${movementPointsBefore}->${survivingUnit.movementPoints}, cost=${movementCost}`);
           } else {
           console.log('[GameState] moveUnit: SUCCESS - unit moved after combat');
           }
@@ -1335,8 +1493,7 @@ export class GameState {
       // Allow settling on matching home territory
     }
 
-    // Capture original tile type BEFORE converting to city (for defender spawning logic)
-    const originalTileType = tile.type;
+    // TASK A: originalTileType removed (defenders permanently disabled)
 
     // Create city on settler's tile
     tile.type = 'city';
@@ -1366,9 +1523,9 @@ export class GameState {
       ownedHexes,
       growthTurn: this.turn,
       productionCooldown: 0,
-      health: 100, // Base health for settlements
-      maxHealth: 100,
-      defendersSpawnedTotal: 0, // Initialize defender counter
+      health: 9, // Base health for settlements
+      maxHealth: 9,
+      // TASK A: defendersSpawnedTotal removed (defenders permanently disabled)
       lastProducedUnitType: undefined, // Initialize production tracking
     };
 
@@ -1382,356 +1539,18 @@ export class GameState {
       this.selectedHex = null;
     }
 
-    // Spawn defenders if US settles
-    if (settler.faction === 'usa') {
-      const settlementTile = this.getTile(settler.coord);
-      const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSpawns') === '1';
-      const debugAI = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugAI') === '1';
-      const shouldLog = debugSpawns || debugAI;
-      
-      if (settlementTile) {
-        if (shouldLog) {
-          console.log(`[GameState] settleCity: US settling at (${settler.coord.q},${settler.coord.r}), originalType=${originalTileType}, region=${settlementTile.region}`);
-        }
-        
-        if (settlementTile.region === 'greenland') {
-          // Greenland defenders (existing logic)
-          if (shouldLog) {
-            console.log(`[GameState] settleCity: spawning Greenland defenders (region=greenland)`);
-          }
-          this.spawnGreenlandDefenders(settlement);
-        } else if (settlementTile.region && settlementTile.region !== 'usa' && originalTileType !== 'usaHome') {
-          // Local defenders for other regions (NOT USA region, NOT usaHome tiles)
-          if (shouldLog) {
-            console.log(`[GameState] settleCity: spawning local defenders (region=${settlementTile.region}, not USA region or usaHome)`);
-          }
-          this.spawnLocalDefendersForRegion(settlement, settler.faction, settlementTile.region);
-        } else {
-          if (shouldLog) {
-            console.log(`[GameState] settleCity: skipping local defenders (region=${settlementTile.region}, originalType=${originalTileType} - US homeland settlement)`);
-          }
-        }
-      }
-    }
+    // TASK A: Defenders permanently removed - no spawning
 
     console.log('[GameState] settleCity: city created at', settler.coord, 'by', settler.faction, 'surrounding tiles converted');
     return true;
   }
 
   /**
-   * Spawn 1 Greenland defender near a US settlement in Greenland (initial spawn)
-   * DEBUG: Can be disabled via ?noGreenlandDefenders=1 or ?noDefenders=1
+   * TASK A: All defender spawn functions permanently deleted
    */
-  private spawnGreenlandDefenders(settlement: Settlement): void {
-    // TASK C: Hard-skip if debug flag is enabled
-    if (this.debugNoGreenlandDefenders) {
-      const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSpawns');
-      if (debugSpawns) {
-        console.log('[DEBUG] spawnGreenlandDefenders: SKIPPED (noGreenlandDefenders enabled)');
-      }
-      return;
-    }
-    
-    const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSpawns');
-    
-    if (debugSpawns) {
-      console.log(`[GameState] spawnGreenlandDefenders: initial spawn for settlement ${settlement.id}`);
-    }
-    
-    // Find a single spawn location near the settlement
-    const spawnCoord = this.findGreenlandDefenderSpawnLocation(settlement.coord);
-    
-    if (!spawnCoord) {
-      if (debugSpawns) {
-        console.log(`[GameState] spawnGreenlandDefenders: no valid spawn location found for settlement ${settlement.id}`);
-      }
-      return;
-    }
-    
-    // Spawn 1 defender
-    const defenderId = `greenland-defender-${spawnCoord.q}-${spawnCoord.r}-${Date.now()}`;
-    const defender: Unit = {
-      id: defenderId,
-      type: 'greenland_defender',
-      coord: spawnCoord,
-      faction: 'greenland',
-      movementPoints: 2,
-      maxMovementPoints: 2,
-      health: 20,
-      maxHealth: 20,
-    };
-    
-    this.units.push(defender);
-    
-    // Update settlement tracking
-    settlement.defendersSpawnedTotal = (settlement.defendersSpawnedTotal || 0) + 1;
-    
-    if (debugSpawns) {
-      console.log(`[GameState] spawnGreenlandDefenders: spawned defender ${defenderId} at (${spawnCoord.q},${spawnCoord.r}), total spawned: ${settlement.defendersSpawnedTotal}`);
-    } else {
-      console.log(`[GameState] spawnGreenlandDefenders: spawned defender ${defenderId} at (${spawnCoord.q},${spawnCoord.r})`);
-    }
-    
-    // Immediately attack the settlement
-    this.attackSettlement(defenderId, settlement.id);
-    
-    console.log('[GameState] Greenland defender attacks!');
-  }
 
   /**
-   * Find a valid spawn location for a Greenland defender near a settlement
-   * Searches in expanding radius (1 → 2 → 3) until a valid tile is found
-   */
-  private findGreenlandDefenderSpawnLocation(settlementCoord: HexCoord): HexCoord | null {
-    for (let radius = 1; radius <= 3; radius++) {
-      const candidates = this.getHexesInRadius(settlementCoord, radius);
-      
-      for (const candidate of candidates) {
-        // Skip the settlement tile itself
-        if (candidate.q === settlementCoord.q && candidate.r === settlementCoord.r) {
-          continue;
-        }
-        
-        const tile = this.getTile(candidate);
-        if (!tile) continue;
-        
-        // Must be passable land (not ocean)
-        if (tile.type === 'ocean') continue;
-        
-        // Must not be occupied by a unit
-        const unitsAtCoord = this.getUnitsAt(candidate);
-        if (unitsAtCoord.length > 0) continue;
-        
-        // Must not be occupied by a settlement
-        const existingSettlement = this.getSettlement(candidate);
-        if (existingSettlement) continue;
-        
-        // Found a valid spawn location
-        return candidate;
-      }
-    }
-    
-    return null; // No valid spawn location found
-  }
-
-  /**
-   * Check for Greenland defender reinforcements on US turn start
-   * Each US settlement in Greenland has a 25% chance to spawn 1 additional defender
-   */
-  /**
-   * Check for Greenland defender reinforcements (25% chance per US turn per settlement)
-   * DEBUG: Can be disabled via ?noGreenlandDefenders=1 or ?noDefenders=1
-   */
-  private checkGreenlandDefenderReinforcements(): void {
-    // TASK C: Skip reinforcements if debug flag is enabled
-    if (this.debugNoGreenlandDefenders) {
-      console.log(`[DEBUG] checkGreenlandDefenderReinforcements: SKIPPED (noGreenlandDefenders enabled)`);
-      return;
-    }
-    
-    const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSpawns');
-    
-    // Get all US settlements in Greenland
-    const usSettlementsInGreenland = Array.from(this.settlements.values()).filter(settlement => {
-      if (settlement.owner !== 'usa') return false;
-      
-      const tile = this.getTile(settlement.coord);
-      return tile && this.isGreenlandLand(tile);
-    });
-    
-    if (usSettlementsInGreenland.length === 0) {
-      return; // No US settlements in Greenland
-    }
-    
-    if (debugSpawns) {
-      console.log(`[GameState] checkGreenlandDefenderReinforcements: checking ${usSettlementsInGreenland.length} US settlements in Greenland`);
-    }
-    
-    // Check each settlement independently
-    for (const settlement of usSettlementsInGreenland) {
-      const currentCount = settlement.defendersSpawnedTotal || 0;
-      
-      // Check if under cap
-      if (currentCount >= GameState.GREENLAND_DEFENDER_MAX_PER_SETTLEMENT) {
-        if (debugSpawns) {
-          console.log(`[GameState] checkGreenlandDefenderReinforcements: settlement ${settlement.id} at cap (${currentCount}/${GameState.GREENLAND_DEFENDER_MAX_PER_SETTLEMENT}), skipping`);
-        }
-        continue;
-      }
-      
-      // Roll for reinforcement (25% chance)
-      const roll = this.seededRandom();
-      const shouldSpawn = roll < GameState.GREENLAND_DEFENDER_REINFORCE_CHANCE;
-      
-      if (debugSpawns) {
-        console.log(`[GameState] checkGreenlandDefenderReinforcements: settlement ${settlement.id}, turn ${this.turn}, roll=${roll.toFixed(3)}, chance=${GameState.GREENLAND_DEFENDER_REINFORCE_CHANCE}, spawn=${shouldSpawn}`);
-      }
-      
-      if (shouldSpawn) {
-        // Find spawn location
-        const spawnCoord = this.findGreenlandDefenderSpawnLocation(settlement.coord);
-        
-        if (!spawnCoord) {
-          if (debugSpawns) {
-            console.log(`[GameState] checkGreenlandDefenderReinforcements: settlement ${settlement.id} - no valid spawn location found`);
-          }
-          continue;
-        }
-        
-        // Spawn defender
-        const defenderId = `greenland-defender-${spawnCoord.q}-${spawnCoord.r}-${Date.now()}-${Math.random()}`;
-        const defender: Unit = {
-          id: defenderId,
-          type: 'greenland_defender',
-          coord: spawnCoord,
-          faction: 'greenland',
-          movementPoints: 2,
-          maxMovementPoints: 2,
-          health: 20,
-          maxHealth: 20,
-        };
-        
-        this.units.push(defender);
-        
-        // Update settlement tracking
-        settlement.defendersSpawnedTotal = currentCount + 1;
-        
-        if (debugSpawns) {
-          console.log(`[GameState] checkGreenlandDefenderReinforcements: settlement ${settlement.id} spawned defender ${defenderId} at (${spawnCoord.q},${spawnCoord.r}), total: ${settlement.defendersSpawnedTotal}/${GameState.GREENLAND_DEFENDER_MAX_PER_SETTLEMENT}`);
-        } else {
-          console.log(`[GameState] Greenland defender reinforcement spawned at (${spawnCoord.q},${spawnCoord.r}) for settlement ${settlement.id}`);
-        }
-        
-        // Immediately attack the settlement
-        this.attackSettlement(defenderId, settlement.id);
-      }
-    }
-  }
-
-  /**
-   * Spawn local defenders for a region when US settles outside Greenland
-   * DEBUG: Can be disabled via ?noDefenders=1
-   */
-  private spawnLocalDefendersForRegion(settlement: Settlement, settlingFaction: Faction, regionId: string): void {
-    // TASK C (optional): Skip local defenders if noDefenders flag is enabled
-    if (this.debugNoDefenders) {
-      console.log(`[DEBUG] spawnLocalDefendersForRegion: SKIPPED (noDefenders enabled) for settlement ${settlement.id} in region ${regionId}`);
-      return;
-    }
-    
-    const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugSpawns') === '1';
-    
-    // Defensive guard: prevent spawning local defenders when US settles in US territory
-    if (regionId === 'usa' && settlingFaction === 'usa') {
-      if (debugSpawns) {
-        console.log(`[GameState] spawnLocalDefendersForRegion: BLOCKED - US settling in US region (region=${regionId}, faction=${settlingFaction})`);
-      }
-      return;
-    }
-    
-    if (debugSpawns) {
-      console.log(`[GameState] spawnLocalDefendersForRegion: region=${regionId}, settlement=${settlement.id}, faction=${settlingFaction}`);
-    }
-    
-    // Map region to defender type and faction
-    let defenderFaction: Faction;
-    
-    switch (regionId) {
-      case 'canada':
-        defenderFaction = 'locals-ca';
-        break;
-      case 'europe':
-        defenderFaction = 'locals-eu';
-        break;
-      case 'centralAmerica':
-        defenderFaction = 'locals-mx';
-        break;
-      case 'usa':
-        // Use na-army for USA region settlements (outside home territory)
-        defenderFaction = 'locals-na';
-        break;
-      case 'africa':
-        // Use na-army for africa as well (or skip if not needed)
-        defenderFaction = 'locals-na';
-        break;
-      default:
-        // Skip unknown regions
-        if (debugSpawns) {
-          console.log(`[GameState] spawnLocalDefendersForRegion: skipping unknown region ${regionId}`);
-        }
-        return;
-    }
-    
-    // Find spawn locations in rings around settlement (radius 1, then 2)
-    const spawnCoords: HexCoord[] = [];
-    
-    for (let radius = 1; radius <= 2 && spawnCoords.length < 3; radius++) {
-      const candidates = this.getHexesInRadius(settlement.coord, radius);
-      
-      for (const candidate of candidates) {
-        if (spawnCoords.length >= 3) break;
-        
-        // Skip the settlement tile itself
-        if (candidate.q === settlement.coord.q && candidate.r === settlement.coord.r) {
-          continue;
-        }
-        
-        const tile = this.getTile(candidate);
-        if (!tile) continue;
-        
-        // Must be playable land (not ocean, not off-map)
-        if (tile.type === 'ocean' || tile.isPlayable === false) continue;
-        
-        // Must not be occupied by a unit
-        const unitsAtCoord = this.getUnitsAt(candidate);
-        if (unitsAtCoord.length > 0) continue;
-        
-        // Must not be occupied by a settlement
-        const existingSettlement = this.getSettlement(candidate);
-        if (existingSettlement) continue;
-        
-        spawnCoords.push(candidate);
-      }
-    }
-    
-    if (debugSpawns) {
-      console.log(`[GameState] spawnLocalDefendersForRegion: found ${spawnCoords.length} spawn locations for region ${regionId}`);
-      spawnCoords.forEach((coord, i) => {
-        console.log(`  [${i + 1}] (${coord.q}, ${coord.r})`);
-      });
-    }
-    
-    // Spawn defenders
-    for (const spawnCoord of spawnCoords) {
-      const defenderId = `local-defender-${regionId}-${spawnCoord.q}-${spawnCoord.r}-${Date.now()}`;
-      const defender: Unit = {
-        id: defenderId,
-        type: 'local_defender',
-        coord: spawnCoord,
-        faction: defenderFaction,
-        movementPoints: 1,
-        maxMovementPoints: 1,
-        health: 18, // Slightly weaker than Greenland defenders
-        maxHealth: 18,
-      };
-      
-      this.units.push(defender);
-      
-      if (debugSpawns) {
-        console.log(`[GameState] spawnLocalDefendersForRegion: spawned ${regionId} defender ${defenderId} at (${spawnCoord.q}, ${spawnCoord.r})`);
-      }
-      
-      // Immediately attack the settlement
-      this.attackSettlement(defenderId, settlement.id);
-    }
-    
-    if (spawnCoords.length > 0) {
-      console.log(`[GameState] ${regionId} local defenders attack! (${spawnCoords.length} spawned)`);
-    }
-  }
-
-  /**
-   * Get all hexes within a radius (using hex distance)
+   * TASK A: getHexesInRadius kept for potential future use (not currently used after defender removal)
    */
   private getHexesInRadius(center: HexCoord, radius: number): HexCoord[] {
     const hexes: HexCoord[] = [];
@@ -1800,7 +1619,7 @@ export class GameState {
   }
 
   /**
-   * Apply melee attack to a settlement
+   * TASK C: Apply melee attack to a settlement (deterministic)
    */
   attackSettlement(attackerUnitId: string, settlementId: string): boolean {
     const attacker = this.units.find(u => u.id === attackerUnitId);
@@ -1815,45 +1634,343 @@ export class GameState {
       return false;
     }
     
-    // Calculate damage
-    let attackerStrength = 10; // Default
-    if (attacker.type === 'greenland_defender') {
-      attackerStrength = 18; // Greenland defenders have 18 melee strength
-    } else if (attacker.type === 'local_defender') {
-      attackerStrength = 16; // Local defenders have 16 melee strength
+    // TASK B: Check hostility
+    if (!this.isHostile(attacker.faction, settlement.owner)) {
+      console.log('[GameState] attackSettlement: not hostile', attacker.faction, 'vs', settlement.owner);
+      return false;
     }
-    const defenderStrength = this.getSettlementStrength(settlementId);
     
-    // Civ-ish damage formula: higher defender reduces damage
-    const damage = Math.max(2, Math.min(10, Math.round(12 * attackerStrength / (attackerStrength + defenderStrength))));
-    const retaliation = Math.max(1, Math.min(8, Math.round(8 * defenderStrength / (attackerStrength + defenderStrength))));
+    // TASK 4: Record HP before attack
+    const attackerHpBefore = attacker.health;
+    const settlementHpBefore = settlement.health;
+    const ownerBefore = settlement.owner;
     
-    console.log('[GameState] attackSettlement: attacker', attackerUnitId, 'strength', attackerStrength, 'vs settlement', settlementId, 'strength', defenderStrength, 'damage', damage, 'retaliation', retaliation);
+    // Faction-based damage: USA stronger (4 damage), Denmark (3 damage)
+    const attackerDamage = attacker.faction === 'usa' ? 4 : 3;
+    const counterattackDamage = 2; // Settlement counterattack
+    
+    const debugAI = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugAI') === '1';
+    if (debugAI) {
+      console.log('[GameState] attackSettlement: attacker', attackerUnitId, 'damage', attackerDamage, 'vs settlement', settlementId, 'counterattack', counterattackDamage);
+    }
     
     // Apply damage
-    settlement.health -= damage;
-    attacker.health -= retaliation;
+    settlement.health -= attackerDamage;
+    attacker.health -= counterattackDamage;
     
-    console.log('[GameState] attackSettlement: settlement health', settlement.health, '/', settlement.maxHealth, 'attacker health', attacker.health, '/', attacker.maxHealth);
+    const attackerHpAfter = attacker.health;
+    const settlementHpAfter = settlement.health;
     
-    // Check if settlement is destroyed
-    if (settlement.health <= 0) {
-      console.log('[GameState] attackSettlement: settlement destroyed!');
-      const settlementKey = `${settlement.coord.q},${settlement.coord.r}`;
-      this.settlements.delete(settlementKey);
+    if (debugAI) {
+      console.log('[GameState] attackSettlement: settlement health', settlementHpAfter, '/', settlement.maxHealth, 'attacker health', attackerHpAfter, '/', attacker.maxHealth);
+    }
+    
+    // Push SETTLEMENT_ATTACK event
+    const attackerEmoji = attacker.faction === 'usa' ? '🇺🇸' : '🇩🇰';
+    const ownerEmoji = ownerBefore === 'usa' ? '🇺🇸' : '🇩🇰';
+    const unitTypeName = attacker.type === 'army' ? 'Army' : 'Settler';
+    
+    this.pushCombatEvent({
+      type: 'SETTLEMENT_ATTACK',
+      turn: this.turn,
+      attackerCoord: attacker.coord,
+      defenderCoord: settlement.coord,
+      attacker: {
+        id: attacker.id,
+        faction: attacker.faction,
+        unitType: attacker.type,
+        hpBefore: attackerHpBefore,
+        hpAfter: attackerHpAfter,
+      },
+      settlement: {
+        id: settlement.id,
+        ownerBefore,
+        ownerAfter: ownerBefore,
+        hpBefore: settlementHpBefore,
+        hpAfter: settlementHpAfter,
+      },
+      message: `${attackerEmoji} ${unitTypeName} attacked ${ownerEmoji} Settlement: -${attackerDamage} HP (retaliation -${counterattackDamage})`,
+    });
+    
+    // Check if attacker died -> push UNIT_DIED
+    const attackerDied = attacker.health <= 0;
+    if (attackerDied) {
+      this.pushCombatEvent({
+        type: 'UNIT_DIED',
+        turn: this.turn,
+        attackerCoord: attacker.coord,
+        attacker: {
+          id: attacker.id,
+          faction: attacker.faction,
+          unitType: attacker.type,
+          hpBefore: attackerHpBefore,
+          hpAfter: attackerHpAfter,
+        },
+        message: `${attackerEmoji} ${unitTypeName} died at (${attacker.coord.q},${attacker.coord.r})`,
+      });
       
-      // Convert tile back to land
-      const tile = this.getTile(settlement.coord);
-      if (tile) {
-        tile.type = 'land';
-        tile.owner = null;
+      if (debugAI) {
+        console.log('[GameState] attackSettlement: attacker destroyed!', attackerUnitId);
+      }
+      this.units = this.units.filter(u => u.id !== attackerUnitId);
+      if (this.selectedUnit?.id === attackerUnitId) {
+        this.selectedUnit = null;
+        this.selectedHex = null;
       }
     }
     
-    // Check if attacker is destroyed
+    // Check if settlement reaches <=0: decide capture vs destroy
+    const settlementDestroyed = settlement.health <= 0;
+    if (settlementDestroyed) {
+      // Rule: If attacker survives, capture; otherwise destroy
+      if (!attackerDied) {
+        // Capture by attacker faction
+        const ownerAfter = attacker.faction;
+        settlement.owner = ownerAfter;
+        
+        this.pushCombatEvent({
+          type: 'SETTLEMENT_CAPTURED',
+          turn: this.turn,
+          attackerCoord: attacker.coord,
+          defenderCoord: settlement.coord,
+          attacker: {
+            id: attacker.id,
+            faction: attacker.faction,
+            unitType: attacker.type,
+            hpBefore: attackerHpBefore,
+            hpAfter: attackerHpAfter,
+          },
+          settlement: {
+            id: settlement.id,
+            ownerBefore,
+            ownerAfter,
+            hpBefore: settlementHpBefore,
+            hpAfter: 0,
+          },
+          message: `🏰 ${ownerEmoji} Settlement captured by ${attackerEmoji} ${unitTypeName} at (${settlement.coord.q},${settlement.coord.r})`,
+        });
+        
+        // Reset settlement health after capture
+        settlement.health = settlement.maxHealth;
+      } else {
+        // Destroyed (attacker died)
+        const settlementKey = `${settlement.coord.q},${settlement.coord.r}`;
+        this.settlements.delete(settlementKey);
+        
+        // Convert tile back to land
+        const tile = this.getTile(settlement.coord);
+        if (tile) {
+          tile.type = 'land';
+          tile.owner = null;
+        }
+        
+        this.pushCombatEvent({
+          type: 'SETTLEMENT_DESTROYED',
+          turn: this.turn,
+          attackerCoord: attacker.coord,
+          defenderCoord: settlement.coord,
+          settlement: {
+            id: settlement.id,
+            ownerBefore,
+            ownerAfter: undefined,
+            hpBefore: settlementHpBefore,
+            hpAfter: 0,
+          },
+          message: `🏰 ${ownerEmoji} Settlement destroyed at (${settlement.coord.q},${settlement.coord.r})`,
+        });
+      }
+    }
+    
+    return true;
+  }
+
+  /**
+   * TASK C: Apply melee attack to a unit (deterministic)
+   */
+  attackUnit(attackerUnitId: string, defenderUnitId: string): boolean {
+    const attacker = this.units.find(u => u.id === attackerUnitId);
+    const defender = this.units.find(u => u.id === defenderUnitId);
+    
+    if (!attacker || !defender) {
+      console.log('[GameState] attackUnit: unit not found', { attacker: !!attacker, defender: !!defender });
+      return false;
+    }
+    
+    // TASK B: Check hostility
+    if (!this.isHostile(attacker.faction, defender.faction)) {
+      console.log('[GameState] attackUnit: not hostile', attacker.faction, 'vs', defender.faction);
+      return false;
+    }
+    
+    // TASK C: Deterministic combat - army attack damage 4, counterattack 2
+    const attackerDamage = attacker.type === 'army' ? 4 : 2;
+    const defenderDamage = defender.type === 'army' ? 2 : 1; // Counterattack
+    
+    const debugAI = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugAI') === '1';
+    if (debugAI) {
+      console.log('[GameState] attackUnit: attacker', attackerUnitId, 'damage', attackerDamage, 'vs defender', defenderUnitId, 'damage', defenderDamage);
+      console.log('[GameState] attackUnit: before - attacker hp', attacker.health, '/', attacker.maxHealth, 'defender hp', defender.health, '/', defender.maxHealth);
+    }
+    
+    // Apply damage
+    defender.health -= attackerDamage;
+    attacker.health -= defenderDamage;
+    
+    if (debugAI) {
+      console.log('[GameState] attackUnit: after - attacker hp', attacker.health, '/', attacker.maxHealth, 'defender hp', defender.health, '/', defender.maxHealth);
+    }
+    
+    // Remove units if destroyed
+    if (defender.health <= 0) {
+      if (debugAI) {
+        console.log('[GameState] attackUnit: defender destroyed!', defenderUnitId);
+      }
+      this.units = this.units.filter(u => u.id !== defenderUnitId);
+      if (this.selectedUnit?.id === defenderUnitId) {
+        this.selectedUnit = null;
+        this.selectedHex = null;
+      }
+    }
+    
     if (attacker.health <= 0) {
-      console.log('[GameState] attackSettlement: attacker destroyed!');
+      if (debugAI) {
+        console.log('[GameState] attackUnit: attacker destroyed!', attackerUnitId);
+      }
       this.units = this.units.filter(u => u.id !== attackerUnitId);
+      if (this.selectedUnit?.id === attackerUnitId) {
+        this.selectedUnit = null;
+        this.selectedHex = null;
+      }
+    }
+    
+    return true;
+  }
+
+  /**
+   * TASK 4: Perform explicit unit attack (for clear attack intent)
+   */
+  performUnitAttack(attackerId: string, defenderId: string): boolean {
+    const attacker = this.units.find(u => u.id === attackerId);
+    const defender = this.units.find(u => u.id === defenderId);
+    
+    if (!attacker || !defender) {
+      console.log('[GameState] performUnitAttack: unit not found', { attacker: !!attacker, defender: !!defender });
+      return false;
+    }
+    
+    // Check hostility
+    if (!this.isHostile(attacker.faction, defender.faction)) {
+      console.log('[GameState] performUnitAttack: not hostile', attacker.faction, 'vs', defender.faction);
+      return false;
+    }
+    
+    // Check adjacency
+    const dist = this.hexDistance(attacker.coord, defender.coord);
+    if (dist !== 1) {
+      console.log('[GameState] performUnitAttack: units not adjacent', dist);
+      return false;
+    }
+    
+    // Check attacker is army
+    if (attacker.type !== 'army') {
+      console.log('[GameState] performUnitAttack: attacker is not an army', attacker.type);
+      return false;
+    }
+    
+    // Record HP before combat
+    const attackerHpBefore = attacker.health;
+    const defenderHpBefore = defender.health;
+    const attackerCoord = { ...attacker.coord };
+    const defenderCoord = { ...defender.coord };
+    
+    // Faction-based damage: USA stronger (4 damage), Denmark (3 damage)
+    const attackerDamage = attacker.faction === 'usa' ? 4 : 3;
+    const counterDamage = 2; // Counterattack is always 2
+    
+    // Apply damage
+    defender.health -= attackerDamage;
+    attacker.health -= counterDamage;
+    
+    // Record HP after combat
+    const attackerHpAfter = attacker.health;
+    const defenderHpAfter = defender.health;
+    
+    // Determine who died
+    const attackerDied = attackerHpAfter <= 0;
+    const defenderDied = defenderHpAfter <= 0;
+    
+    // Push UNIT_COMBAT event first
+    const attackerEmoji = attacker.faction === 'usa' ? '🇺🇸' : '🇩🇰';
+    const defenderEmoji = defender.faction === 'usa' ? '🇺🇸' : '🇩🇰';
+    const attackerTypeName = attacker.type === 'army' ? 'Army' : 'Settler';
+    const defenderTypeName = defender.type === 'army' ? 'Army' : 'Settler';
+    
+    this.pushCombatEvent({
+      type: 'UNIT_COMBAT',
+      turn: this.turn,
+      attackerCoord,
+      defenderCoord,
+      attacker: {
+        id: attacker.id,
+        faction: attacker.faction,
+        unitType: attacker.type,
+        hpBefore: attackerHpBefore,
+        hpAfter: attackerHpAfter,
+      },
+      defender: {
+        id: defender.id,
+        faction: defender.faction,
+        unitType: defender.type,
+        hpBefore: defenderHpBefore,
+        hpAfter: defenderHpAfter,
+      },
+      message: `${attackerEmoji} ${attackerTypeName} hit ${defenderEmoji} ${defenderTypeName} for ${attackerDamage} (counter ${counterDamage})`,
+    });
+    
+    // Push UNIT_DIED events for deaths (BEFORE removing from arrays)
+    if (attackerDied) {
+      this.pushCombatEvent({
+        type: 'UNIT_DIED',
+        turn: this.turn,
+        attackerCoord,
+        attacker: {
+          id: attacker.id,
+          faction: attacker.faction,
+          unitType: attacker.type,
+          hpBefore: attackerHpBefore,
+          hpAfter: attackerHpAfter,
+        },
+        message: `${attackerEmoji} ${attackerTypeName} died at (${attackerCoord.q},${attackerCoord.r})`,
+      });
+    }
+    
+    if (defenderDied) {
+      this.pushCombatEvent({
+        type: 'UNIT_DIED',
+        turn: this.turn,
+        attackerCoord: defenderCoord,
+        attacker: {
+          id: defender.id,
+          faction: defender.faction,
+          unitType: defender.type,
+          hpBefore: defenderHpBefore,
+          hpAfter: defenderHpAfter,
+        },
+        message: `${defenderEmoji} ${defenderTypeName} died at (${defenderCoord.q},${defenderCoord.r})`,
+      });
+    }
+    
+    // Remove dead units AFTER pushing events
+    if (attackerDied) {
+      this.units = this.units.filter((u) => u.id !== attacker.id);
+      if (this.selectedUnit?.id === attacker.id) {
+        this.selectedUnit = null;
+        this.selectedHex = null;
+      }
+    }
+    
+    if (defenderDied) {
+      this.units = this.units.filter((u) => u.id !== defender.id);
     }
     
     return true;
@@ -2181,8 +2298,8 @@ export class GameState {
       faction: settlement.owner,
       movementPoints: 1,
       maxMovementPoints: 1,
-      health: unitType === 'army' ? 3 : 1,
-      maxHealth: unitType === 'army' ? 3 : 1,
+      health: unitType === 'army' ? 6 : 1,
+      maxHealth: unitType === 'army' ? 6 : 1,
     };
 
     this.units.push(newUnit);
@@ -2370,7 +2487,14 @@ export class GameState {
       return;
     }
 
-    console.log('[GameState] captureSettlement: capturing settlement at', coord, 'from', settlement.owner, 'to', faction);
+    // Log settlement capture event
+    const ownerBefore = settlement.owner;
+    const hpBefore = settlement.health;
+    
+    console.log('[GameState] captureSettlement: capturing settlement at', coord, 'from', ownerBefore, 'to', faction);
+    
+    // Find capturing unit (if any)
+    const capturingUnit = this.getUnitsAt(coord).find(u => u.faction === faction);
     
     // Flip settlement owner
     settlement.owner = faction;
@@ -2384,6 +2508,25 @@ export class GameState {
     if (tile && tile.type === 'city') {
       tile.productionCooldown = 0;
     }
+    
+    // Log capture event
+    const ownerEmoji = ownerBefore === 'usa' ? '🇺🇸' : '🇩🇰';
+    const newOwnerEmoji = faction === 'usa' ? '🇺🇸' : '🇩🇰';
+    
+    this.pushCombatEvent({
+      type: 'SETTLEMENT_CAPTURED',
+      turn: this.turn,
+      attackerCoord: capturingUnit ? capturingUnit.coord : coord,
+      defenderCoord: coord,
+      settlement: {
+        id: settlement.id,
+        ownerBefore,
+        ownerAfter: faction,
+        hpBefore,
+        hpAfter: settlement.health,
+      },
+      message: `🏰 ${ownerEmoji} Settlement captured by ${newOwnerEmoji} at (${coord.q},${coord.r})`,
+    });
   }
 
   private captureTile(coord: HexCoord, faction: Faction): void {
@@ -2822,8 +2965,8 @@ export class GameState {
           faction: unitData.faction,
           movementPoints: unitData.type === 'army' ? 2 : 2,
           maxMovementPoints: unitData.type === 'army' ? 2 : 2,
-          health: unitData.type === 'army' ? 3 : 1,
-          maxHealth: unitData.type === 'army' ? 3 : 1,
+          health: unitData.type === 'army' ? 6 : 1,
+          maxHealth: unitData.type === 'army' ? 6 : 1,
         });
       }
     }
@@ -2857,9 +3000,9 @@ export class GameState {
           ownedHexes: new Set([key]),
           growthTurn: 0,
           productionCooldown: 0,
-          health: 100,
-          maxHealth: 100,
-          defendersSpawnedTotal: 0, // Initialize defender counter
+          health: 9,
+          maxHealth: 9,
+          // TASK A: defendersSpawnedTotal removed (defenders permanently disabled)
         };
         
         // Add adjacent hexes to settlement territory
@@ -2904,6 +3047,16 @@ export class GameState {
       usaUnits: usaUnits.length,
       denmarkUnits: denmarkUnits.length,
     });
+    
+    // TASK A: Permanently remove all defenders on load
+    const beforeCount = this.units.length;
+    this.units = this.units.filter(u => {
+      // TASK A: Defenders removed - only allow valid factions
+      return u.faction === 'usa' || u.faction === 'denmark';
+    });
+    if (beforeCount !== this.units.length) {
+      console.log(`[GameState] Removed ${beforeCount - this.units.length} invalid units on load (permanent defender removal)`);
+    }
     
     // TASK: Debug Greenland tile accounting
     const debugGreenland = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugGreenland') === '1';
@@ -3237,8 +3390,8 @@ export class GameState {
         faction: 'usa',
         movementPoints: 1,
         maxMovementPoints: 1,
-        health: 3,
-        maxHealth: 3,
+        health: 6,
+        maxHealth: 6,
       });
     }
 
@@ -3264,8 +3417,8 @@ export class GameState {
         faction: 'denmark',
         movementPoints: 1,
         maxMovementPoints: 1,
-        health: 3,
-        maxHealth: 3,
+        health: 6,
+        maxHealth: 6,
       });
     }
   }
@@ -3304,7 +3457,7 @@ export class GameState {
     const isNowUSTurn = this.currentFactionTurn === 'usa' || 
                         (this.currentFactionTurn === null && this.turn % 2 === 1);
     if (isNowUSTurn) {
-      this.checkGreenlandDefenderReinforcements();
+    // TASK A: Defender reinforcements permanently disabled
     }
     
     this.selectedHex = null;
@@ -4621,11 +4774,8 @@ export class GameState {
   private scoreAttack(unit: Unit, target: Unit): number {
     let score = 0;
     
-    // Calculate expected damage
-    let attackerStrength = 10;
-    if (unit.type === 'greenland_defender' || unit.type === 'local_defender') {
-      attackerStrength = unit.type === 'greenland_defender' ? 18 : 16;
-    }
+    // TASK A: Calculate expected damage (defenders removed)
+    const attackerStrength = unit.type === 'army' ? 10 : 5; // Army: 10, Settler: 5
     
     const expectedDamage = Math.max(2, Math.min(10, Math.round(12 * attackerStrength / (attackerStrength + 10))));
     const expectedRetaliation = Math.max(1, Math.min(8, Math.round(8 * 10 / (attackerStrength + 10))));
@@ -5016,8 +5166,45 @@ export class GameState {
       }
     }
     
-    // Priority 1: Check for immediate attacks (adjacent enemies)
+    // TASK D: Priority 1 for military units: Attack adjacent hostile units
+    if (unit.type === 'army') {
+      // Find all hostile units (not just playerUnits - check all units)
+      const allUnits = this.units.filter(u => u.health > 0);
+      const adjacentHostiles = allUnits.filter(u => {
+        if (!this.isHostile(unit.faction, u.faction)) return false;
+        const dist = this.hexDistance(unit.coord, u.coord);
+        return dist === 1;
+      });
+      
+      if (adjacentHostiles.length > 0) {
+        // Attack the first adjacent hostile unit
+        const target = adjacentHostiles[0];
+        if (debugAI) {
+          console.log(`[AI] ${unit.id} (${unit.type}): Priority 1 ATTACK adjacent hostile ${target.id} at (${target.coord.q},${target.coord.r})`);
+        }
+        return { action: 'attack', target: target.coord, score: 10000 };
+      }
+      
+      // Also check for adjacent hostile settlements
+      const allSettlements = Array.from(this.settlements.values());
+      const adjacentHostileSettlements = allSettlements.filter(s => {
+        if (!this.isHostile(unit.faction, s.owner)) return false;
+        const dist = this.hexDistance(unit.coord, s.coord);
+        return dist === 1;
+      });
+      
+      if (adjacentHostileSettlements.length > 0) {
+        const target = adjacentHostileSettlements[0];
+        if (debugAI) {
+          console.log(`[AI] ${unit.id} (${unit.type}): Priority 1 ATTACK adjacent hostile settlement ${target.id} at (${target.coord.q},${target.coord.r})`);
+        }
+        return { action: 'attack', target: target.coord, score: 10000 };
+      }
+    }
+    
+    // Legacy: Check for immediate attacks (adjacent enemies) for non-military units
     const adjacentEnemies = playerUnits.filter(u => {
+      if (!this.isHostile(unit.faction, u.faction)) return false;
       const dist = this.hexDistance(unit.coord, u.coord);
       return dist === 1;
     });
@@ -5281,34 +5468,95 @@ export class GameState {
         }
       }
       
-      // TASK 3: If defenders are blocking a settler, armies should engage
-      const usSettlers = this.units.filter(u => u.faction === 'usa' && u.type === 'settler' && u.health > 0);
-      for (const settler of usSettlers) {
-        const settlerTile = this.getTile(settler.coord);
-        if (settlerTile && settlerTile.region === 'greenland') {
-          // Find hostile units within 2 tiles of settler
-          const nearbyHostiles = playerUnits.filter(u => {
-            const dist = this.hexDistance(settler.coord, u.coord);
-            return dist <= 2;
-          });
-          
-          if (nearbyHostiles.length > 0) {
-            // Prefer moves that get closer to blocking defenders
-            for (const hex of validReachable) {
-              let escortBonus = 0;
-              for (const hostile of nearbyHostiles) {
-                const distToHostile = this.hexDistance(hex, hostile.coord);
-                if (distToHostile <= 1) {
-                  escortBonus += 1000; // Huge bonus for engaging blockers
-                } else if (distToHostile <= 2) {
-                  escortBonus += 300; // Bonus for getting close
-                }
-              }
-              if (escortBonus > 0) {
-                const baseMoveScore = this.scoreMove(unit, hex, greenlandObjectives, playerUnits, currentTarget);
-                actions.push({ action: 'move', target: hex, score: baseMoveScore + escortBonus });
-              }
+      // TASK D: Military units seek and destroy hostile units/settlements
+      // Find all hostile units and settlements
+      const allUnits = this.units.filter(u => u.health > 0);
+      const hostileUnits = allUnits.filter(u => this.isHostile(unit.faction, u.faction));
+      const allSettlements = Array.from(this.settlements.values());
+      const hostileSettlements = allSettlements.filter(s => this.isHostile(unit.faction, s.owner));
+      
+      // Priority 2: Pick target - nearest enemy settler OR enemy army within radius 10
+      let bestTarget: HexCoord | null = null;
+      let bestTargetCost = Infinity;
+      const SEARCH_RADIUS = 10;
+      
+      // Find nearest enemy settler or army within radius
+      for (const hostile of hostileUnits) {
+        if (hostile.type === 'settler' || hostile.type === 'army') {
+          const dist = this.hexDistance(unit.coord, hostile.coord);
+          if (dist <= SEARCH_RADIUS) {
+            const cost = this.estimateTravelCost(unit, unit.coord, hostile.coord);
+            if (cost < bestTargetCost && cost !== Infinity) {
+              bestTargetCost = cost;
+              bestTarget = hostile.coord;
             }
+          }
+        }
+      }
+      
+      // If no nearby enemy units, find nearest enemy settlement in Greenland
+      if (!bestTarget) {
+        const greenlandHostileSettlements = hostileSettlements.filter(s => {
+          const tile = this.getTile(s.coord);
+          return tile && tile.region === 'greenland';
+        });
+        
+        for (const settlement of greenlandHostileSettlements) {
+          const cost = this.estimateTravelCost(unit, unit.coord, settlement.coord);
+          if (cost < bestTargetCost && cost !== Infinity) {
+            bestTargetCost = cost;
+            bestTarget = settlement.coord;
+          }
+        }
+      }
+      
+      // If still no target, find nearest enemy settlement anywhere
+      if (!bestTarget) {
+        for (const settlement of hostileSettlements) {
+          const cost = this.estimateTravelCost(unit, unit.coord, settlement.coord);
+          if (cost < bestTargetCost && cost !== Infinity) {
+            bestTargetCost = cost;
+            bestTarget = settlement.coord;
+          }
+        }
+      }
+      
+      if (bestTarget) {
+        // Move toward target using strict cost decrease
+        const costField = this.computeCostField(unit, unit.coord);
+        const targetKey = `${bestTarget.q},${bestTarget.r}`;
+        const currentCost = costField.get(targetKey) ?? Infinity;
+        
+        if (currentCost === Infinity) {
+          // Target unreachable - replan
+          if (debugAI) {
+            console.log(`[AI] ${unit.id} (${unit.type}): target unreachable, replanning`);
+          }
+          // Will fall through to default move logic
+        } else {
+          // Find neighbor that strictly decreases cost
+          let bestNeighbor: HexCoord | null = null;
+          let bestNeighborCost = currentCost;
+          
+          for (const hex of validReachable) {
+            const hexKey = `${hex.q},${hex.r}`;
+            const hexCost = costField.get(hexKey);
+            if (hexCost !== undefined && hexCost < bestNeighborCost) {
+              bestNeighborCost = hexCost;
+              bestNeighbor = hex;
+            }
+          }
+          
+          if (bestNeighbor) {
+            if (debugAI) {
+              console.log(`[AI] ${unit.id} (${unit.type}): moving toward target (${bestTarget.q},${bestTarget.r}), cost ${currentCost.toFixed(2)} -> ${bestNeighborCost.toFixed(2)}`);
+            }
+            return { action: 'move', target: bestNeighbor, score: 1000 };
+          } else {
+            if (debugAI) {
+              console.log(`[AI] ${unit.id} (${unit.type}): cannot decrease cost to target, waiting`);
+            }
+            return { action: 'wait', score: 0 };
           }
         }
       }
@@ -5421,15 +5669,52 @@ export class GameState {
   private chooseCityProduction(settlement: Settlement, aiFaction: Faction): UnitType | null {
     const debugAI = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugAI') === '1';
     
-    // US AI has special expansion strategy
+    // TASK E: Check if enemy unit is within 6 tiles - force military
+    const allUnits = this.units.filter(u => u.health > 0);
+    const hostileUnits = allUnits.filter(u => this.isHostile(aiFaction, u.faction));
+    const nearbyEnemies = hostileUnits.filter(u => {
+      const dist = this.hexDistance(settlement.coord, u.coord);
+      return dist <= 6;
+    });
+    
+    if (nearbyEnemies.length > 0) {
+      if (debugAI) {
+        console.log(`[AI] City ${settlement.id}: FORCE military (${nearbyEnemies.length} enemy units within 6 tiles)`);
+      }
+      return 'army';
+    }
+    
+    // TASK E: Alternate settler/military by lastProducedUnitType
+    const lastProduced = settlement.lastProducedUnitType;
+    if (lastProduced === undefined) {
+      // First production: produce settler
+      if (debugAI) {
+        console.log(`[AI] City ${settlement.id}: First production - settler`);
+      }
+      return 'settler';
+    } else if (lastProduced === 'settler') {
+      // Last was settler, produce army
+      if (debugAI) {
+        console.log(`[AI] City ${settlement.id}: Alternating - producing army (last was settler)`);
+      }
+      return 'army';
+    } else {
+      // Last was army, produce settler
+      if (debugAI) {
+        console.log(`[AI] City ${settlement.id}: Alternating - producing settler (last was army)`);
+      }
+      return 'settler';
+    }
+    
+    // US AI has special expansion strategy (legacy - may be overridden above)
     if (aiFaction === 'usa') {
       return this.chooseUSCityProduction(settlement, debugAI);
     }
     
-    // Denmark AI uses original logic
+    // Denmark AI uses original logic (legacy - may be overridden above)
     const aiUnits = this.units.filter(u => u.faction === aiFaction && u.health > 0);
     const aiSettlers = aiUnits.filter(u => u.type === 'settler');
-    const playerUnits = this.units.filter(u => u.faction !== aiFaction && u.faction !== 'greenland' && !u.faction.startsWith('locals-') && u.health > 0);
+    const playerUnits = this.units.filter(u => this.isHostile(aiFaction, u.faction) && u.health > 0);
     
     // Count Greenland control
     const greenlandControl = this.getGreenlandControl(aiFaction);
@@ -5454,13 +5739,13 @@ export class GameState {
     }
     
     // 3. If player is threatening (close units), prioritize army
-    const nearbyEnemies = playerUnits.filter(u => {
+    const nearbyEnemiesDenmark = playerUnits.filter(u => {
       const dist = this.hexDistance(settlement.coord, u.coord);
       return dist <= 5;
     });
-    if (nearbyEnemies.length > 0) {
+    if (nearbyEnemiesDenmark.length > 0) {
       if (debugAI) {
-        console.log(`[AI] City ${settlement.id}: building army (${nearbyEnemies.length} nearby enemies)`);
+        console.log(`[AI] City ${settlement.id}: building army (${nearbyEnemiesDenmark.length} nearby enemies)`);
       }
       return 'army';
     }
@@ -5603,6 +5888,10 @@ export class GameState {
       console.log(`[AI] ===== AI TURN START (${aiFaction}) =====`);
       console.log(`[AI] Turn counter: ${this.aiTurnCounter}, Cache cleared`);
       
+      // TASK D: Log defender counts
+      const defenderCounts = this.countDefenders();
+      console.log('[DEBUG] defender counts', defenderCounts);
+      
       // Log US expansion phase if US AI
       if (aiFaction === 'usa') {
         const expansionPhase = this.getUSAExpansionPhase();
@@ -5612,6 +5901,13 @@ export class GameState {
         console.log(`[AI] US Expansion Phase: ${expansionPhase}`);
         console.log(`[AI] US Status: ${settlerCount} settlers, ${settlementCount} settlements, ${(greenlandControl.pct * 100).toFixed(1)}% Greenland control`);
       }
+    }
+    
+    // TASK D: Also log defender counts when debugSpawns is enabled
+    const debugSpawns = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debugSpawns');
+    if (debugSpawns) {
+      const defenderCounts = this.countDefenders();
+      console.log('[DEBUG] defender counts', defenderCounts);
     }
     
     // Get Greenland objectives
@@ -5635,6 +5931,16 @@ export class GameState {
     console.log(`[AI] ===== AI TURN START (${aiFaction.toUpperCase()}) =====`);
     console.log(`[AI] Current player: ${currentPlayer}, Human player: ${this.settings?.faction || 'unknown'}, Is AI turn: ${currentPlayer === aiFaction}`);
     console.log(`[AI] Greenland objectives: ${greenlandObjectives.length} tiles`);
+    
+    // TASK F: Log unit counts by faction/type
+    const usaUnits = this.units.filter(u => u.faction === 'usa' && u.health > 0);
+    const usaSettlers = usaUnits.filter(u => u.type === 'settler');
+    const usaArmies = usaUnits.filter(u => u.type === 'army');
+    const denmarkUnits = this.units.filter(u => u.faction === 'denmark' && u.health > 0);
+    const denmarkSettlers = denmarkUnits.filter(u => u.type === 'settler');
+    const denmarkArmies = denmarkUnits.filter(u => u.type === 'army');
+    
+    console.log(`[AI] Unit counts: USA=${usaUnits.length} (settlers=${usaSettlers.length}, armies=${usaArmies.length}), Denmark=${denmarkUnits.length} (settlers=${denmarkSettlers.length}, armies=${denmarkArmies.length})`);
     console.log(`[AI] AI units: ${aiUnits.length} total (${aiSettlers.length} settlers, ${aiArmies.length} armies)`);
     console.log(`[AI] AI settlements: ${aiSettlements.length}`);
     console.log(`[AI] Player units: ${playerUnits.length}, Player settlements: ${playerSettlements.length}`);
@@ -5699,24 +6005,35 @@ export class GameState {
       let actionTaken = false;
       
       if (bestAction.action === 'attack' && bestAction.target) {
-        // Attack adjacent enemy
-        const enemy = playerUnits.find(u => 
-          u.coord.q === bestAction.target!.q && u.coord.r === bestAction.target!.r
+        // TASK C: Attack unit or settlement
+        const debugAI = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debugAI') === '1';
+        
+        // Check if target is a unit
+        const enemyUnit = this.units.find(u => 
+          u.coord.q === bestAction.target!.q && u.coord.r === bestAction.target!.r &&
+          this.isHostile(aiUnit.faction, u.faction)
         );
-        if (enemy) {
-          // Move to attack (combat happens automatically in moveUnit if adjacent)
-          const moved = this.moveUnit(aiUnit, bestAction.target);
-          if (moved) {
-            actionTaken = true;
-            console.log(`[AI] Unit ${aiUnit.id} attacked ${enemy.id}`);
-            // Check if we can attack settlement
-            const finalTile = this.getTile(bestAction.target);
-            if (finalTile?.type === 'city') {
-              const settlement = this.getSettlement(bestAction.target);
-              if (settlement && settlement.owner !== aiFaction) {
-                this.attackSettlement(aiUnit.id, settlement.id);
-              }
+        
+        if (enemyUnit) {
+          // Attack unit
+          if (debugAI) {
+            console.log(`[AI] ${aiUnit.id} attacking unit ${enemyUnit.id} at (${bestAction.target.q},${bestAction.target.r})`);
+          }
+          this.attackUnit(aiUnit.id, enemyUnit.id);
+        } else {
+          // Check if target is a settlement
+          const enemySettlement = Array.from(this.settlements.values()).find(s =>
+            s.coord.q === bestAction.target!.q && s.coord.r === bestAction.target!.r &&
+            this.isHostile(aiUnit.faction, s.owner)
+          );
+          
+          if (enemySettlement) {
+            // Attack settlement
+            if (debugAI) {
+              console.log(`[AI] ${aiUnit.id} attacking settlement ${enemySettlement.id} at (${bestAction.target.q},${bestAction.target.r})`);
             }
+            this.attackSettlement(aiUnit.id, enemySettlement.id);
+            actionTaken = true;
           }
         }
       } else if (bestAction.action === 'settle' && aiUnit.type === 'settler') {
@@ -5788,118 +6105,6 @@ export class GameState {
   }
 
   /**
-   * Execute AI turn for local defenders (hostile to US)
-   * Local defenders prioritize attacking US units and settlements
+   * TASK A: Local defenders permanently removed - function deleted
    */
-  async executeLocalDefendersTurn(): Promise<void> {
-    // Get all local defender units
-    const localDefenders = this.units.filter(
-      (u) => u.faction.startsWith('locals-') && u.health > 0 && u.movementPoints > 0
-    );
-
-    if (localDefenders.length === 0) return;
-
-    // Process each local defender
-    for (const defender of localDefenders) {
-      // Find nearest US unit or settlement
-      const usUnits = this.units.filter(u => u.faction === 'usa' && u.health > 0);
-      const usSettlements = Array.from(this.settlements.values()).filter(s => s.owner === 'usa');
-      
-      let target: { coord: HexCoord; priority: number } | null = null;
-      
-      // Check for adjacent US units (highest priority - attack immediately)
-      for (const usUnit of usUnits) {
-        const dist = this.hexDistance(defender.coord, usUnit.coord);
-        if (dist === 1) {
-          // Adjacent - attack if possible (for now, just move toward)
-          target = { coord: usUnit.coord, priority: 10 };
-          break;
-        }
-      }
-      
-      // If no adjacent target, find nearest US unit or settlement
-      if (!target) {
-        const allTargets: Array<{ coord: HexCoord; priority: number }> = [];
-        
-        for (const usUnit of usUnits) {
-          const dist = this.hexDistance(defender.coord, usUnit.coord);
-          allTargets.push({ coord: usUnit.coord, priority: 5 - dist }); // Closer = higher priority
-        }
-        
-        for (const settlement of usSettlements) {
-          const dist = this.hexDistance(defender.coord, settlement.coord);
-          if (dist === 1) {
-            // Adjacent settlement - attack it
-            this.attackSettlement(defender.id, settlement.id);
-            continue; // Skip movement for this defender
-          }
-          allTargets.push({ coord: settlement.coord, priority: 3 - dist });
-        }
-        
-        if (allTargets.length > 0) {
-          // Sort by priority (higher = better)
-          allTargets.sort((a, b) => b.priority - a.priority);
-          target = allTargets[0];
-        }
-      }
-      
-      // Move toward target if found
-      if (target) {
-        const reachable = this.getReachableHexes(defender);
-        const validReachable = reachable.filter(hex => {
-          const tile = this.getTile(hex);
-          return tile !== null;
-        });
-        
-        if (validReachable.length > 0) {
-          // Move toward target (pick closest reachable hex to target)
-          let bestMove: HexCoord | null = null;
-          let bestDist = Infinity;
-          
-          for (const hex of validReachable) {
-            const dist = this.hexDistance(hex, target.coord);
-            if (dist < bestDist) {
-              bestDist = dist;
-              bestMove = hex;
-            }
-          }
-          
-          if (bestMove) {
-            this.moveUnit(defender, bestMove);
-            
-            // Check if we're now adjacent to a settlement and can attack
-            const finalTile = this.getTile(bestMove);
-            if (finalTile) {
-              const adjacentSettlement = this.getSettlement(bestMove);
-              if (!adjacentSettlement) {
-                // Check adjacent hexes for settlements
-                const neighbors = this.getNeighbors(bestMove);
-                for (const neighbor of neighbors) {
-                  const neighborSettlement = this.getSettlement(neighbor);
-                  if (neighborSettlement && neighborSettlement.owner === 'usa') {
-                    this.attackSettlement(defender.id, neighborSettlement.id);
-                    break;
-                  }
-                }
-              } else if (adjacentSettlement.owner === 'usa') {
-                this.attackSettlement(defender.id, adjacentSettlement.id);
-              }
-            }
-          }
-        }
-      } else {
-        // No target found - move randomly
-        const reachable = this.getReachableHexes(defender);
-        const validReachable = reachable.filter(hex => {
-          const tile = this.getTile(hex);
-          return tile !== null;
-        });
-        
-        if (validReachable.length > 0) {
-          const randomMove = validReachable[Math.floor(Math.random() * validReachable.length)];
-          this.moveUnit(defender, randomMove);
-        }
-      }
-    }
-  }
 }

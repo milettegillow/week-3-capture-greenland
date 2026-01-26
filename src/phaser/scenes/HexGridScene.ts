@@ -1,5 +1,5 @@
 import { Scene } from 'phaser';
-import { HexCoord, Tile, Unit, Faction } from '../../game/gameState';
+import { HexCoord, Tile, Unit, Faction, CombatEvent } from '../../game/gameState';
 import { axialToPixel, pixelToAxial } from '../../hex/hexMath';
 import { classifyTerrain } from '../../game/map/classifyTerrain';
 import { CameraDirector, Side } from '../camera/CameraDirector';
@@ -97,6 +97,10 @@ export class HexGridScene extends Scene {
   private lastPointerScreen: { x: number; y: number } | null = null; // Last pointer screen position for delta calculation
   private wasDraggingCamera: boolean = false; // Track if we were dragging during this pointer session (to suppress clicks)
   private spaceKey: Phaser.Input.Keyboard.Key | null = null; // Space key (kept for backward compatibility, but not required)
+  
+  // TASK 6: Combat visual effects
+  private combatFxGraphics?: Phaser.GameObjects.Graphics;
+  private combatFxTimer?: Phaser.Time.TimerEvent;
 
   public getBackgroundImage(): Phaser.GameObjects.Image | null {
     return this.backgroundImage;
@@ -4204,6 +4208,91 @@ export class HexGridScene extends Scene {
       y: minY - padding,
       width: boundsWidth + 2 * padding,
       height: boundsHeight + 2 * padding,
+    });
+  }
+
+  /**
+   * TASK 6: Show combat visual effects (pulsing red rings around combatants)
+   */
+  public showCombatFx(events: CombatEvent[]): void {
+    if (!events || events.length === 0) return;
+    
+    // Get the most recent event
+    const event = events[events.length - 1];
+    
+    // Clear any existing combat FX
+    if (this.combatFxGraphics) {
+      this.combatFxGraphics.destroy();
+      this.combatFxGraphics = undefined;
+    }
+    if (this.combatFxTimer) {
+      this.combatFxTimer.remove();
+      this.combatFxTimer = undefined;
+    }
+    
+    if (!this.hexSize) return; // Can't draw without hex size
+    
+    // Create graphics for combat FX
+    this.combatFxGraphics = this.add.graphics();
+    this.combatFxGraphics.setDepth(1000); // Above units
+    
+    // Draw pulsing red rings at attacker and defender coords
+    const drawPulsingRing = (coord: HexCoord, color: number = 0xff0000) => {
+      const pixel = axialToPixel(coord.q, coord.r, this.hexSize!, this.offsetX, this.offsetY);
+      const radius = this.hexSize! * 0.8;
+      
+      // Draw outer ring
+      this.combatFxGraphics!.lineStyle(3, color, 1);
+      this.combatFxGraphics!.strokeCircle(pixel.x, pixel.y, radius);
+      
+      // Draw inner ring
+      this.combatFxGraphics!.lineStyle(2, color, 0.7);
+      this.combatFxGraphics!.strokeCircle(pixel.x, pixel.y, radius * 0.6);
+    };
+    
+    // Draw at attacker coord
+    if (event.attackerCoord) {
+      drawPulsingRing(event.attackerCoord);
+    }
+    
+    // Draw at defender coord if present
+    if (event.defenderCoord) {
+      drawPulsingRing(event.defenderCoord);
+    }
+    
+    // Animate fade out
+    let alpha = 1;
+    const fadeOut = () => {
+      if (!this.combatFxGraphics) return;
+      
+      alpha -= 0.05;
+      if (alpha <= 0) {
+        this.combatFxGraphics.destroy();
+        this.combatFxGraphics = undefined;
+        if (this.combatFxTimer) {
+          this.combatFxTimer.remove();
+          this.combatFxTimer = undefined;
+        }
+        return;
+      }
+      
+      this.combatFxGraphics.clear();
+      this.combatFxGraphics.setAlpha(alpha);
+      
+      // Redraw with new alpha
+      if (event.attackerCoord) {
+        drawPulsingRing(event.attackerCoord);
+      }
+      if (event.defenderCoord) {
+        drawPulsingRing(event.defenderCoord);
+      }
+    };
+    
+    // Fade out over ~1000ms (20 frames at 50ms each)
+    this.combatFxTimer = this.time.addEvent({
+      delay: 50,
+      callback: fadeOut,
+      repeat: 20,
     });
   }
 }

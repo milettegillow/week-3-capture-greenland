@@ -43,6 +43,9 @@ export const CityInfoPanel: React.FC<CityInfoPanelProps> = ({ selectedCity, game
       <div style={{ fontSize: '12px', marginBottom: '10px', color: '#95a5a6' }}>
         Position: ({selectedCity.coord.q}, {selectedCity.coord.r})
       </div>
+      <div style={{ fontSize: '12px', marginBottom: '10px' }}>
+        Health: {settlement.health} / {settlement.maxHealth}
+      </div>
       
       {cooldown > 0 ? (
         <div style={{ fontSize: '12px', marginBottom: '15px', color: '#f39c12' }}>

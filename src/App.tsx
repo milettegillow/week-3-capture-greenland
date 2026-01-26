@@ -225,6 +225,12 @@ function App() {
     if (winCondition) {
       setGameOver({ winner: winCondition.winner, reason: winCondition.reason });
     }
+    
+    // TASK 7: Show combat FX (UI reads directly from gameState)
+    const combatEventsThisTurn = gameState.consumeCombatEventsThisTurn();
+    if (combatEventsThisTurn.length > 0 && scene) {
+      scene.showCombatFx(combatEventsThisTurn);
+    }
   };
 
   useEffect(() => {
@@ -571,8 +577,8 @@ function App() {
     // Run AI turn without cinematic camera
     gameState.executeAITurn().then(() => {
       updateDisplay();
-      // Execute local defenders turn (hostile to US)
-      return gameState.executeLocalDefendersTurn();
+      // TASK A: Local defenders permanently removed
+      return Promise.resolve();
     }).then(() => {
         updateDisplay();
       // End AI turn - this switches back to player's turn
@@ -922,7 +928,7 @@ function App() {
             isPlayerTurn={gameStateRef.current.isPlayerTurn()}
             onEndTurn={handleEndTurn} 
             gameState={gameStateRef.current}
-            playerFaction={gameStateRef.current.getSettings()?.faction || 'usa'} 
+            playerFaction={gameStateRef.current.getSettings()?.faction || 'usa'}
           />
           {gameOver && (
             <div
